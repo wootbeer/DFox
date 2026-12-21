@@ -60,8 +60,25 @@ static void log_backtrace(void)
 	for (i = 0; i < n; i++)
 		platform_log("  at 0x%lx", (unsigned long)((char *)pc[i] - &__executable_start));
 }
+#include <signal.h>
+static void on_crash(int sig)
+{
+	platform_log("FATAL: signal %d", sig);
+	log_backtrace();
+	signal(sig, SIG_DFL);
+	raise(sig);
+}
+static void install_backtrace(void)
+{
+	if (getenv("DFOX_BACKTRACE")) {
+		signal(SIGSEGV, on_crash);
+		signal(SIGABRT, on_crash);
+		signal(SIGFPE, on_crash);
+	}
+}
 #else
 static void log_backtrace(void) {}
+static void install_backtrace(void) {}
 #endif
 
 void platform_fatal(const char *msg)
@@ -315,6 +332,7 @@ int main(int argc, char **argv)
 #ifdef _WIN32
 	install_crash_handlers();
 #endif
+	install_backtrace();
 	atexit(log_exit);
 	platform_log("DFox starting in %s", game_dir);
 	for (i = 0; i < argc; i++)

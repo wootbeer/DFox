@@ -25,6 +25,7 @@ void rails_level_loaded(void);		// gameseq.c, after load_level(): lay a new trac
 void rails_filter_controls(void);	// end of controls_read_all(): no turning, no reverse
 int rails_flying_controls(object *obj);	// read_flying_controls(): 1 = done
 void rails_note_death(void);		// the player's ship just blew up
+void rails_launched(object *w, vms_vector *dir);	// laser.c
 void rails_aim(object *obj, vms_vector *pos, int segnum, vms_vector *dir);	// laser.c
 int rails_camera(vms_vector *eye, vms_matrix *m, int *seg);	// render.c: 1 = use it
 void rails_after_render(void);		// render.c, 3D view done: crosshair ray, track guide

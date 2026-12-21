@@ -167,7 +167,13 @@ int laser_are_related( int o1, int o2 )
 	//	Here is the 09/07/94 change -- Siblings must be identical, others can hurt each other
 	// See if they're siblings...
 	if ( Objects[o1].ctype.laser_info.parent_signature==Objects[o2].ctype.laser_info.parent_signature )
-		if (Objects[o1].id == PROXIMITY_ID  || Objects[o2].id == PROXIMITY_ID)
+		if ((Objects[o1].id == PROXIMITY_ID  || Objects[o2].id == PROXIMITY_ID)
+#ifdef DFOX_SDL3
+			// on the rails the ship's guns fire the way its bombs go: they
+			// would set them all off at once
+			&& !rails_active()
+#endif
+			)
 			return 0;		//if either is proximity, then can blow up, so say not related
 		else
 			return 1;
@@ -812,6 +818,9 @@ void Laser_player_fire_spread_delay(object *obj, int laser_type, int gun_num, fi
 	objnum = Laser_create_new( &LaserDir, &LaserPos, LaserSeg, obj-Objects, laser_type, make_sound );
 	if (objnum == -1)
 		return;
+#ifdef DFOX_SDL3
+	rails_launched(&Objects[objnum], &LaserDir);
+#endif
 
 	//	If this weapon is supposed to be silent, set that bit!
 	if (!make_sound)

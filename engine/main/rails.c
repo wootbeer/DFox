@@ -49,6 +49,7 @@
 #include "fuelcen.h"
 #include "gauges.h"
 #include "weapon.h"
+#include "laser.h"
 #include "gamefont.h"
 #include "gr.h"
 #include "3d.h"
@@ -140,6 +141,7 @@ static char Behind[MAX_OBJECTS];
 
 #define BASE_SPEED	i2f(42)
 #define LAT_SPEED	i2f(62)
+#define BOMB_LEAD	i2f(45)	// a bomb's speed over the ship's
 #define SHIP_MARGIN	i2f(1)
 #define CAM_BACK	i2f(24)
 #define CAM_UP		i2f(7)
@@ -1711,6 +1713,20 @@ void rails_after_render(void)
 		}
 	}
 	(void)tseg;
+}
+
+// A proximity bomb takes the dropper's speed, and the ship always moves:
+// left like that it rode along just in front of the ship. On the rails it is
+// tossed well ahead instead, a slow mine that keeps going till it meets
+// something: an enemy, or a wall, where it goes off rather than bounce
+// about forever.
+void rails_launched(object *w, vms_vector *dir)
+{
+	if (!rails_active() || w->id != PROXIMITY_ID || w->ctype.laser_info.parent_num != ConsoleObject - Objects)
+		return;
+	vm_vec_copy_scale(&w->mtype.phys_info.velocity, dir, Speed + BOMB_LEAD);
+	w->mtype.phys_info.drag = 0;
+	w->mtype.phys_info.flags &= ~PF_BOUNCE;
 }
 
 void rails_aim(object *obj, vms_vector *pos, int segnum, vms_vector *dir)
