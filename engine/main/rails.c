@@ -128,6 +128,11 @@ static vms_vector Aim_point;
 static int Aim_valid;
 static int Lock_obj = -1, Lock_sig = -1;
 static vms_vector Cam_eye;
+static void dump_track(void);
+static fix Hold_blend;			// 0..1: the camera turning to the reactor / boss
+#define GUIDE_DOTS 24
+static short Guide_x[GUIDE_DOTS], Guide_y[GUIDE_DOTS];
+static int N_guide;
 
 // Robots behind the ship
 static fix Behind_since[MAX_OBJECTS];
@@ -142,6 +147,8 @@ static char Behind[MAX_OBJECTS];
 #define OPEN_AHEAD	i2f(110)
 #define BLAST_AHEAD	i2f(14)
 #define BEHIND_GONE	(F1_0 * 3 / 2)
+#define ENERGY_FLOOR	i2f(25)
+#define ENERGY_REFILL	i2f(3)		// a second
 
 static v3 v3_of(vms_vector *v) { v3 r = { f2fl(v->x), f2fl(v->y), f2fl(v->z) }; return r; }
 static vms_vector vms_of(v3 a) { vms_vector r; r.x = fl2f(a.x); r.y = fl2f(a.y); r.z = fl2f(a.z); return r; }
@@ -611,25 +618,63 @@ static void add_turn(void)
 static void add_piece(short *p, int n, int last_side, int at_target)
 {
 	int m = leg_poly(p, n, NULL, last_side, Poly, Poly_seg);
-	if (at_target && Target_obj >= 0 && m > 1) {
-		v3 tp = v3_of(&Objects[Target_obj].pos);
-		float keep = f2fl(Objects[Target_obj].size) * 2.5f + 18.0f;
-		while (m > 2 && len(sub(Poly[m - 2], tp)) < keep)
-			m--;
-		if (len(sub(Poly[m - 1], tp)) < keep) {
-			v3 d = norm(sub(Poly[m - 1], Poly[m - 2]));
-			float back = keep - len(sub(Poly[m - 1], tp));
-			int s = Poly_seg[m - 1];
-			v3 q = sub(Poly[m - 1], mul(d, back));
-			if (inside(q, &s))
-				Poly[m - 1] = q;
-		}
-	}
+	(void)at_target;	// trimmed later, by hold_point()
 	if (m < 2) {
 		Poly[1] = Poly[0];
 		m = 2;
 	}
 	add_leg(Poly, m, p[0]);
+}
+
+static int sees(vms_vector *from, int seg, vms_vector *to)
+{
+	fvi_query fq;
+	fvi_info hit;
+	fq.p0 = from;
+	fq.startseg = seg;
+	fq.p1 = to;
+	fq.rad = 0;
+	fq.thisobjnum = -1;
+	fq.ignore_obj_list = NULL;
+	fq.flags = 0;
+	return find_vector_intersection(&fq, &hit) == HIT_NONE;
+}
+
+// Where leg 1 stops: the last sample that can see the target from a good
+// distance, so the fight is not at a wall. Round a corner, closer in is
+// allowed; failing both, the distance alone decides.
+static void hold_point(void)
+{
+	vms_vector *tp = &Objects[Target_obj].pos;
+	fix size = Objects[Target_obj].size;
+	fix keep = fixmul(size, fl2f(2.5f)) + i2f(18);
+	fix min_d = fixmul(size, fl2f(1.5f)) + i2f(10);
+	int i, near_i = -1, close_i = -1, first = -1;
+	for (i = Track_n - 1; i > 0; i--) {
+		fix d = vm_vec_dist(&Track[i].pos, tp);
+		if (d < min_d)
+			continue;
+		if (first < 0)
+			first = i;
+		if (d >= keep && near_i < 0)
+			near_i = i;
+		if (sees(&Track[i].pos, Track[i].seg, tp)) {
+			if (d >= keep) {
+				Track_n = i + 1;
+				return;
+			}
+			if (close_i < 0)
+				close_i = i;
+		}
+		if (Track[first].dist - Track[i].dist > keep + i2f(120))
+			break;
+	}
+	if (close_i > 0)
+		Track_n = close_i + 1;
+	else if (near_i > 0) {
+		platform_log("rails: no clear view of the target");
+		Track_n = near_i + 1;
+	}
 }
 
 static void rails_build(void)
@@ -756,6 +801,8 @@ static void rails_build(void)
 		Track_n = 0;
 		return;
 	}
+	if (Target_obj >= 0)
+		hold_point();
 	hold_pos = v3_of(&Track[Track_n - 1].pos);
 	hold_seg = Track[Track_n - 1].seg;
 	if (Target_obj >= 0)
@@ -774,10 +821,56 @@ static void rails_build(void)
 	build_frames();
 	find_portals();
 	map_segments();
+	dump_track();
 	platform_log("rails: level %d: %d samples, %.0f units, %d legs, %d turns, target %s, exit %s, %d of %d segments on track",
 		Current_level_num, Track_n, f2fl(Track[Track_n - 1].dist), Legs, Turns,
 		Target_type == 1 ? "reactor" : Target_type == 2 ? "boss" : "none",
 		Exit_seg >= 0 ? "yes" : "no", Segs_on_track, Highest_segment_index + 1);
+}
+
+// Testing: DFOX_TRACK_DUMP=<folder> writes trackNN.json there (the level's
+// segment edges and the track), for maps of the route.
+static void dump_track(void)
+{
+	const char *dir = getenv("DFOX_TRACK_DUMP");
+	char path[1024];
+	FILE *f;
+	int i, k;
+	static const int edges[12][2] = { {0,1},{1,2},{2,3},{3,0},{4,5},{5,6},{6,7},{7,4},{0,4},{1,5},{2,6},{3,7} };
+	if (!dir)
+		return;
+	snprintf(path, sizeof(path), "%s/track%02d.json", dir, Current_level_num < 0 ? 100 - Current_level_num : Current_level_num);
+	f = fopen(path, "w");
+	if (!f)
+		return;
+	fprintf(f, "{\"level\":%d,\"hold\":%d,\"target\":%d,\"verts\":[", Current_level_num, Hold_index, Target_type);
+	for (i = 0; i <= Highest_vertex_index; i++)
+		fprintf(f, "%s[%.1f,%.1f,%.1f]", i ? "," : "", f2fl(Vertices[i].x), f2fl(Vertices[i].y), f2fl(Vertices[i].z));
+	fprintf(f, "],\"edges\":[");
+	{
+		int first = 1;
+		for (i = 0; i <= Highest_segment_index; i++)
+			for (k = 0; k < 12; k++) {
+				fprintf(f, "%s[%d,%d]", first ? "" : ",", Segments[i].verts[edges[k][0]], Segments[i].verts[edges[k][1]]);
+				first = 0;
+			}
+	}
+	fprintf(f, "],\"track\":[");
+	for (i = 0; i < Track_n; i += 2)
+		fprintf(f, "%s[%.1f,%.1f,%.1f]", i ? "," : "", f2fl(Track[i].pos.x), f2fl(Track[i].pos.y), f2fl(Track[i].pos.z));
+	fprintf(f, "],\"objects\":[");
+	{
+		int first = 1;
+		for (i = 0; i <= Highest_object_index; i++) {
+			object *o = &Objects[i];
+			if (o->type != OBJ_ROBOT && o->type != OBJ_HOSTAGE && o->type != OBJ_CNTRLCEN && o->type != OBJ_POWERUP)
+				continue;
+			fprintf(f, "%s[%d,%d,%.1f,%.1f,%.1f]", first ? "" : ",", o->type, o->id, f2fl(o->pos.x), f2fl(o->pos.y), f2fl(o->pos.z));
+			first = 0;
+		}
+	}
+	fprintf(f, "]}\n");
+	fclose(f);
 }
 
 void rails_get_info(rails_info *info)
@@ -913,8 +1006,11 @@ void rails_filter_controls(void)
 			autofire = getenv("DFOX_AUTOFIRE") ? 1 : 0;
 			slide = getenv("DFOX_SLIDE") ? 1 : 0;
 		}
-		if (autofire)
+		if (autofire) {
 			Controls.fire_primary_state = 1;
+			if (getenv("DFOX_GOD"))
+				Players[Player_num].shields = i2f(200);
+		}
 		if (slide) {
 			int ph = (GameTime >> 15) % 8;
 			keyd_pressed[KEY_D] = ph < 2;
@@ -1084,6 +1180,7 @@ int rails_flying_controls(object *obj)
 		Speed = BASE_SPEED;
 		Exit_fired = 0;
 		Hold_msg = Escape_msg = 0;
+		Hold_blend = 0;
 		Was_dead = 0;
 		Ret_x = Ret_y = -1;
 	}
@@ -1140,6 +1237,12 @@ int rails_flying_controls(object *obj)
 	set_idx();
 	frame_at(Rail_s, &tpos, &m, &tseg);
 	fwd = m.fvec;
+	{
+		int holding = Hold_index >= 0 && target_alive() && Rail_s >= Track[Hold_index].dist - i2f(30);
+		Hold_blend += fixmul(holding ? F1_0 : -F1_0, FrameTime);
+		if (Hold_blend < 0) Hold_blend = 0;
+		if (Hold_blend > F1_0 * 7 / 10) Hold_blend = F1_0 * 7 / 10;
+	}
 
 	// --- sliding inside the tunnel
 	{
@@ -1205,6 +1308,14 @@ int rails_flying_controls(object *obj)
 		vm_vector_2_matrix(&obj->orient, &f, &u, NULL);
 	}
 
+	// The ship can't fly off to an energy centre: below a little energy it
+	// slowly gets some back, so the lasers never go quiet for good.
+	if (Players[Player_num].energy < ENERGY_FLOOR) {
+		Players[Player_num].energy += fixmul(ENERGY_REFILL, FrameTime);
+		if (Players[Player_num].energy > ENERGY_FLOOR)
+			Players[Player_num].energy = ENERGY_FLOOR;
+	}
+
 	doors_and_walls();
 	robots_behind(obj, &fwd);
 	magnet(obj, &fwd);
@@ -1226,6 +1337,7 @@ int rails_flying_controls(object *obj)
 	if (!Exit_fired && Exit_seg >= 0 && Rail_s >= Track[Track_n - 1].dist - i2f(3) && !target_alive()) {
 		Exit_fired = 1;
 		check_trigger(&Segments[Exit_seg], Exit_side, obj - Objects);
+		platform_log("rails: exit reached (level %d, t=%.1f, endlevel %d)", Current_level_num, f2fl(GameTime), Endlevel_sequence);
 	}
 	return 1;
 }
@@ -1256,7 +1368,7 @@ int rails_camera(vms_vector *eye, vms_matrix *m, int *seg)
 	// ship moves about the screen
 	want = p->pos;
 	vm_vec_scale_add2(&want, &tm.fvec, -CAM_BACK);
-	vm_vec_scale_add2(&want, &tm.uvec, CAM_UP);
+	vm_vec_scale_add2(&want, &tm.uvec, CAM_UP + fixmul(CAM_UP * 2, Hold_blend));
 	vm_vec_scale_add2(&want, &tm.rvec, -fixmul(Off_x, F1_0 * 35 / 100));
 	vm_vec_scale_add2(&want, &tm.uvec, -fixmul(Off_y, F1_0 * 35 / 100));
 	fq.p0 = &p->pos;
@@ -1273,6 +1385,13 @@ int rails_camera(vms_vector *eye, vms_matrix *m, int *seg)
 	vm_vec_scale_add2(&look, &tm.fvec, i2f(60));
 	vm_vec_scale_add2(&look, &tm.rvec, -fixmul(Off_x, F1_0 / 2));
 	vm_vec_scale_add2(&look, &tm.uvec, -fixmul(Off_y, F1_0 / 2) + CAM_UP / 2);
+	if (Hold_blend > 0 && Target_obj >= 0) {
+		// stopped at the reactor / boss: look at it, from higher up
+		vms_vector tp = Objects[Target_obj].pos;
+		look.x += fixmul(tp.x - look.x, Hold_blend);
+		look.y += fixmul(tp.y - look.y, Hold_blend);
+		look.z += fixmul(tp.z - look.z, Hold_blend);
+	}
 	vm_vec_sub(&dir, &look, eye);
 	vm_vector_2_matrix(m, &dir, &tm.uvec, NULL);
 	Cam_eye = *eye;
@@ -1348,6 +1467,51 @@ void rails_after_render(void)
 		Ret_x = f2i(Ret_fx);
 		Ret_y = f2i(Ret_fy);
 	}
+	{	// testing (DFOX_AUTOFIRE): the crosshair on the nearest robot in view
+		static int bot = -1;
+		if (bot < 0)
+			bot = getenv("DFOX_AUTOFIRE") ? 1 : 0;
+		if (bot) {
+			fix bd = i2f(350);
+			int bx = Ahead_sx, by = Ahead_sy, bt = -1;
+			for (i = 0; i <= Highest_object_index; i++) {
+				object *o = &Objects[i];
+				int ox, oy;
+				fix d;
+				fvi_query fq;
+				fvi_info hit;
+				if ((o->type != OBJ_ROBOT && o->type != OBJ_CNTRLCEN) || (o->flags & (OF_SHOULD_BE_DEAD | OF_EXPLODING)))
+					continue;
+				d = vm_vec_dist_quick(&o->pos, &ship->pos);
+				if (i == Target_obj)
+					d /= 4;		// the reactor or boss first
+				if (d > bd || !project(&o->pos, &ox, &oy) || ox < 0 || oy < 0 || ox >= w || oy >= h)
+					continue;
+				fq.p0 = &ship->pos;
+				fq.startseg = ship->segnum;
+				fq.p1 = &o->pos;
+				fq.rad = 0;
+				fq.thisobjnum = ship - Objects;
+				fq.ignore_obj_list = NULL;
+				fq.flags = FQ_TRANSWALL;
+				if (find_vector_intersection(&fq, &hit) != HIT_NONE)
+					continue;
+				bd = d;
+				bt = i;
+				bx = ox + cx;
+				by = oy + cy;
+			}
+			Ret_x = bx;
+			Ret_y = by;
+			{
+				static int last_t = -2;
+				if (bt != last_t) {
+					platform_log("rails bot: target %d type %d dist %.0f (reactor %d)", bt, bt >= 0 ? Objects[bt].type : -1, f2fl(bd), Target_obj);
+					last_t = bt;
+				}
+			}
+		}
+	}
 	if (Ret_x < cx) Ret_x = cx;
 	if (Ret_x > cx + w - 1) Ret_x = cx + w - 1;
 	if (Ret_y < cy) Ret_y = cy;
@@ -1374,6 +1538,26 @@ void rails_after_render(void)
 			find_vector_intersection(&fq, &hit);
 			Aim_point = hit.hit_pnt;
 			Aim_valid = 1;
+		}
+	}
+
+	// the track ahead, as dots (Options: Show the track ahead)
+	N_guide = 0;
+	if (Rails_show_track) {
+		int k;
+		for (k = 1; k <= GUIDE_DOTS; k++) {
+			vms_vector gp;
+			vms_matrix gm;
+			int gs, gx, gy;
+			fix gd = Rail_s + i2f(12) * k;
+			if (gd > end_dist())
+				break;
+			frame_at(gd, &gp, &gm, &gs);
+			if (project(&gp, &gx, &gy)) {
+				Guide_x[N_guide] = gx + cx;
+				Guide_y[N_guide] = gy + cy;
+				N_guide++;
+			}
 		}
 	}
 
@@ -1444,6 +1628,12 @@ void rails_draw_hud(void)
 	int x = Ret_x, y = Ret_y, s, g, i;
 	if (!rails_active() || !Track_n || Player_is_dead || x < 0)
 		return;
+	if (N_guide) {
+		int r = grd_curcanv->cv_bitmap.bm_w / 400 + 1;
+		gr_setcolor(gr_getcolor(10, 24, 31));
+		for (i = 0; i < N_guide; i++)
+			gr_rect(Guide_x[i] - r, Guide_y[i] - r, Guide_x[i] + r, Guide_y[i] + r);
+	}
 	s = grd_curcanv->cv_bitmap.bm_w / 60 + 4;	// arm length
 	g = s / 3 + 1;					// gap
 	if (Lock_obj >= 0)

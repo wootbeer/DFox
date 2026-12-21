@@ -149,7 +149,15 @@ Environment variables for automated runs (headless with `xvfb-run`):
 `DFOX_SHOT_SECS=<s>` saves a frame every s seconds, `DFOX_QUIT_SECS=<s>`
 quits after s seconds, `DFOX_AUTOFIRE=1` holds the trigger, `DFOX_SLIDE=1`
 weaves the ship about, `DFOX_RAILS_LOG=1` logs the ship's place on the track
-every 2 seconds.
+every 2 seconds, `DFOX_GOD=1` keeps the shields full. The autofire bot
+also puts the crosshair on the nearest robot in view (the reactor or boss
+first), so `DFOX_AUTOFIRE=1 DFOX_GOD=1` flies a level hands-off; the log
+says `level N finished` when it is done.
+
+`DFOX_TRACK_DUMP=<folder>` writes the level's track to
+`<folder>/trackNN.json`, and `tools/trackmap.py <folder> -o tracks.html`
+draws every dumped track over its mine, from above and from the side. The
+page holds mine outlines from the game data, so keep it to yourself.
 
 ## If it closes on start
 

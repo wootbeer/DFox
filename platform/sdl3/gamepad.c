@@ -100,7 +100,7 @@ static float axis(SDL_Gamepad *p, SDL_GamepadAxis a)
 #define UNBOUND	(-1)
 
 enum { ACT_FIRE1, ACT_FIRE2, ACT_FLARE, ACT_BOMB, ACT_NEXT1, ACT_PREV1, ACT_NEXT2,
-	   ACT_UP, ACT_DOWN, ACT_ZOOMIN, ACT_ZOOMOUT, ACT_MAP, ACT_MENU, ACT_COUNT };
+	   ACT_FASTER, ACT_SLOWER, ACT_ZOOMIN, ACT_ZOOMOUT, ACT_MAP, ACT_MENU, ACT_COUNT };
 
 static const struct {
 	const char *id, *label;
@@ -114,8 +114,8 @@ static const struct {
 	{ "next_primary",   "Next primary",      0,       { SDL_GAMEPAD_BUTTON_NORTH, SDL_GAMEPAD_BUTTON_DPAD_RIGHT } },
 	{ "prev_primary",   "Previous primary",  0,       { SDL_GAMEPAD_BUTTON_DPAD_LEFT, UNBOUND } },
 	{ "next_secondary", "Next secondary",    0,       { SDL_GAMEPAD_BUTTON_EAST, UNBOUND } },
-	{ "lift_up",        "Lift up",           K_E,     { SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER, UNBOUND } },
-	{ "lift_down",      "Lift down",         K_Q,     { SDL_GAMEPAD_BUTTON_LEFT_SHOULDER, UNBOUND } },
+	{ "faster",         "Faster",            K_E,     { SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER, UNBOUND } },
+	{ "slower",         "Slower",            K_Q,     { SDL_GAMEPAD_BUTTON_LEFT_SHOULDER, UNBOUND } },
 	{ "zoom_in",        "Zoom in",           0,       { SDL_GAMEPAD_BUTTON_DPAD_UP, UNBOUND } },
 	{ "zoom_out",       "Zoom out",          0,       { SDL_GAMEPAD_BUTTON_DPAD_DOWN, UNBOUND } },
 	{ "automap",        "Automap",           K_TAB,   { SDL_GAMEPAD_BUTTON_BACK, UNBOUND } },

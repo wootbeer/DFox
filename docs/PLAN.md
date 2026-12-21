@@ -40,8 +40,8 @@ the ship moves, the camera, and a few level rules.
   a score.
 - **Pickups:** powerups and hostages near the track ahead drift into the
   ship, since it can't turn to get them.
-- **Set pieces:** the ship stops in front of the reactor or boss until it
-  is destroyed ("Destroy the reactor!"), turns round, and races to the exit
+- **Set pieces:** the ship stops in front of the reactor or boss, at the
+  last point of the track with a clear view of it, until it is destroyed ("Destroy the reactor!"), turns round, and races to the exit
   at whatever speed the countdown needs. Matcens (ambush waves), lights and
   the exit fire through the level's own triggers as the ship flies through
   them. A dead end on the route (a key room) is flown in and back out after
@@ -72,10 +72,11 @@ Android-only.
 2. ~~Track builder and rails flight; level 1 plays start to exit on its own
    with only the trigger held.~~
 3. Every level: the track builds, reaches the reactor and the exit, and a
-   hands-off run (auto-fire) finishes it. Boss levels (7, 14, 21, 27).
+   hands-off run (auto-fire) finishes it. Boss levels (7, 27).
 4. Set pieces: doors closing behind the ship, scripted ambushes at matcens,
    a boost / brake meter, hit flash and screen shake.
-5. Track report: maps of every level with its track (tools/rails).
+5. ~~Track report: maps of every level with its track~~
+   (`DFOX_TRACK_DUMP` + `tools/trackmap.py`).
 6. Android touch layout for rails (left thumb slides, right thumb aims).
 
 ## Open questions

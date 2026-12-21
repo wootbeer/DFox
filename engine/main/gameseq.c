@@ -1248,6 +1248,10 @@ void PlayerFinishedLevel(int secret_flag)
 {
 	int	rval;
 	int 	was_multi = 0;
+#ifdef DFOX_SDL3
+	extern void platform_log(const char *fmt, ...);
+	platform_log("level %d finished%s", Current_level_num, secret_flag ? " (secret exit)" : "");
+#endif
 	In_screen = true;
 
 	//credit the player for hostages
