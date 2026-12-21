@@ -1,0 +1,19 @@
+# Game data is not redistributable: keep it out of the repo
+*.HOG
+*.hog
+*.PIG
+*.pig
+*.HAM
+*.ham
+*.PAK
+*.pak
+data/
+out/
+__pycache__/
+*.pyc
+build/
+build-*/
+*.plr
+*.sg?
+descent.cfg
+dfox-music.mid

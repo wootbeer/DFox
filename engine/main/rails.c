@@ -1,0 +1,1473 @@
+/*
+ * DFox: Descent on rails.
+ *
+ * Track: when a level starts, a route is found through the segment graph
+ * (doors count as open, keys don't matter): from the player start past each
+ * key's room in turn (blue, red, gold) to the reactor (or the boss), then on
+ * to the exit. Every detour that comes back the way it went (a dead-end key
+ * room, say) is cut out, so the ship never flies the same tunnel twice in a
+ * leg. The route goes through the middle of each opening between segments;
+ * that line is rounded off (Chaikin), checked to stay inside the mine, and
+ * sampled every TRACK_STEP units. Each sample has a frame (forward, up,
+ * right: up is carried along the track and pulled gently towards the
+ * segments' own up, so the view never spins) and the free room around it
+ * left, right, above and below, measured with rays.
+ *
+ * Flying: the ship moves along the track by itself. The player slides it
+ * inside the tunnel's cross-section (the free room, less the ship's size)
+ * and aims a crosshair that moves on its own (mouse / right stick). E / Q
+ * (RB / LB) speed up and slow down; nothing turns the ship around.
+ *
+ * Set pieces: the ship stops in front of the reactor (or the boss) until it
+ * is destroyed, then turns and heads for the exit at whatever speed the
+ * countdown needs. Doors ahead open by themselves; blastable walls left
+ * standing break as the ship reaches them; force fields on the track are
+ * gone. Keys are removed from the level. Robots behind the ship stop
+ * shooting and, once well behind, vanish. Matcens, lights and the exit work
+ * through the level's own triggers as the ship flies through them.
+ */
+#include <stdlib.h>
+#include <stdio.h>
+#include <math.h>
+#include <string.h>
+
+#include "inferno.h"
+#include "game.h"
+#include "object.h"
+#include "player.h"
+#include "controls.h"
+#include "key.h"
+#include "kconfig.h"
+#include "args.h"
+#include "gameseg.h"
+#include "gameseq.h"
+#include "endlevel.h"
+#include "vecmat.h"
+#include "fvi.h"
+#include "wall.h"
+#include "switch.h"
+#include "fuelcen.h"
+#include "gauges.h"
+#include "weapon.h"
+#include "gamefont.h"
+#include "gr.h"
+#include "3d.h"
+#include "robot.h"
+#include "powerup.h"
+#include "ai.h"
+#include "physics.h"
+#include "newdemo.h"
+#include "rails.h"
+
+int Rails_enabled = 1;
+int Rails_draw_viewer = 0;
+int Rails_invert_y = 0;
+int Rails_aim_assist = 1;
+int Rails_show_track = 0;
+
+extern fix Cruise_speed;
+extern int Player_num;
+extern int Player_is_dead;
+extern void platform_log(const char *fmt, ...);
+
+// ---------------------------------------------------------------------------
+// Track
+
+#define TRACK_STEP	2.0f		// units between samples
+#define MAX_TRACK	24000
+#define MAX_PORTALS	1024
+#define MAX_POLY	(MAX_SEGMENTS * 3)
+#define EXT_MAX		60.0f		// free room measured up to this far
+#define TURN_POINTS	40		// samples for the turn-around at the reactor
+
+typedef struct { float x, y, z; } v3;
+
+typedef struct {
+	vms_vector pos, f, u, r;
+	fix dist;			// along the track
+	fix ext[4];			// free room: +r, -r, +u, -u
+	short seg;
+} rail_pt;
+
+typedef struct {
+	fix dist;
+	short seg, side, wall;
+	char done;
+} rail_portal;
+
+static rail_pt Track[MAX_TRACK];
+static int Track_n;
+static rail_portal Portals[MAX_PORTALS];
+static int N_portals;
+static int Hold_index = -1;		// stop here until the reactor / boss is destroyed
+static int Target_obj = -1, Target_sig = -1, Target_type = 0;	// 1 reactor, 2 boss
+static short Exit_seg = -1, Exit_side = -1;
+static int Legs;
+static short Seg_track[MAX_SEGMENTS];	// nearest track sample to each segment (-1 none)
+static int Segs_on_track;
+static int Need_build = 1;
+
+// Flight state
+static fix Rail_s;			// distance along the track
+static int Rail_idx;			// sample at or before Rail_s
+static fix Off_x, Off_y, Vel_x, Vel_y;	// offset from the track in its frame, and its speed
+static fix Speed;
+static int Was_dead;
+static fix Death_s;
+static int Exit_fired;
+static int Hold_msg, Escape_msg;
+static fix Saved_drag = -1;
+static short Saved_flags;
+
+// Crosshair, in game-screen pixels, and what it points at.
+static int Ret_x = -1, Ret_y = -1;
+static fix Ret_fx, Ret_fy;		// gamepad: fractional position
+static fix Pad_idle;
+static int Ship_sx = -1, Ship_sy = -1, Ahead_sx = -1, Ahead_sy = -1;
+static vms_vector Aim_point;
+static int Aim_valid;
+static int Lock_obj = -1, Lock_sig = -1;
+static vms_vector Cam_eye;
+
+// Robots behind the ship
+static fix Behind_since[MAX_OBJECTS];
+static int Behind_sig[MAX_OBJECTS];
+static char Behind[MAX_OBJECTS];
+
+#define BASE_SPEED	i2f(42)
+#define LAT_SPEED	i2f(62)
+#define SHIP_MARGIN	i2f(1)
+#define CAM_BACK	i2f(24)
+#define CAM_UP		i2f(7)
+#define OPEN_AHEAD	i2f(110)
+#define BLAST_AHEAD	i2f(14)
+#define BEHIND_GONE	(F1_0 * 3 / 2)
+
+static v3 v3_of(vms_vector *v) { v3 r = { f2fl(v->x), f2fl(v->y), f2fl(v->z) }; return r; }
+static vms_vector vms_of(v3 a) { vms_vector r; r.x = fl2f(a.x); r.y = fl2f(a.y); r.z = fl2f(a.z); return r; }
+static v3 add(v3 a, v3 b) { v3 r = { a.x + b.x, a.y + b.y, a.z + b.z }; return r; }
+static v3 sub(v3 a, v3 b) { v3 r = { a.x - b.x, a.y - b.y, a.z - b.z }; return r; }
+static v3 mul(v3 a, float k) { v3 r = { a.x * k, a.y * k, a.z * k }; return r; }
+static float dot(v3 a, v3 b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
+static v3 cross(v3 a, v3 b) { v3 r = { a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x }; return r; }
+static float len(v3 a) { return sqrtf(dot(a, a)); }
+static v3 norm(v3 a) { float l = len(a); return l > 1e-6f ? mul(a, 1.0f / l) : a; }
+
+static v3 seg_center(int s)
+{
+	vms_vector c;
+	compute_segment_center(&c, &Segments[s]);
+	return v3_of(&c);
+}
+
+static v3 side_center(int s, int side)
+{
+	vms_vector c;
+	compute_center_point_on_side(&c, &Segments[s], side);
+	return v3_of(&c);
+}
+
+// A segment's own up: from its bottom side's middle to its top side's.
+static void seg_up(segment *sp, vms_vector *up)
+{
+	vms_vector t, b;
+	compute_center_point_on_side(&t, sp, WTOP);
+	compute_center_point_on_side(&b, sp, WBOTTOM);
+	vm_vec_sub(up, &t, &b);
+	vm_vec_normalize(up);
+}
+
+// Can the route go through this side, and at what extra cost?
+static int side_route(int s, int side, float *mult)
+{
+	segment *seg = &Segments[s];
+	int w = seg->sides[side].wall_num;
+	*mult = 1.0f;
+	if (seg->children[side] < 0)
+		return 0;
+	if (w < 0)
+		return 1;
+	switch (Walls[w].type) {
+	case WALL_OPEN:
+	case WALL_ILLUSION:
+		return 1;
+	case WALL_DOOR:
+		if (Walls[w].clip_num >= 0 && (WallAnims[Walls[w].clip_num].flags & WCF_HIDDEN))
+			*mult = 3.0f;		// a secret door: only if there's no other way
+		else
+			*mult = 1.2f;
+		return 1;
+	case WALL_BLASTABLE:
+		*mult = 1.5f;
+		return 1;
+	case WALL_CLOSED:			// force field
+		*mult = 6.0f;
+		return 1;
+	}
+	return 0;
+}
+
+// Shortest route from a to b; used segments cost more. Returns the length
+// of the segment list written to out (0 if there is none).
+static float Dist[MAX_SEGMENTS];
+static short Prev[MAX_SEGMENTS];
+static char Done[MAX_SEGMENTS];
+static char Used[MAX_SEGMENTS];
+static v3 Centers[MAX_SEGMENTS];
+
+static int route(int a, int b, short *out, int max)
+{
+	int n = Highest_segment_index + 1, i, k, cnt;
+	if (a < 0 || b < 0)
+		return 0;
+	for (i = 0; i < n; i++) {
+		Dist[i] = 1e30f;
+		Prev[i] = -1;
+		Done[i] = 0;
+	}
+	Dist[a] = 0;
+	for (;;) {
+		int best = -1, side;
+		float bd = 1e30f;
+		for (i = 0; i < n; i++)
+			if (!Done[i] && Dist[i] < bd) {
+				bd = Dist[i];
+				best = i;
+			}
+		if (best < 0 || best == b)
+			break;
+		Done[best] = 1;
+		for (side = 0; side < MAX_SIDES_PER_SEGMENT; side++) {
+			float mult, d;
+			int ch = Segments[best].children[side];
+			if (!side_route(best, side, &mult) || Done[ch])
+				continue;
+			d = len(sub(Centers[ch], Centers[best])) * mult * (Used[ch] ? 4.0f : 1.0f);
+			if (bd + d < Dist[ch]) {
+				Dist[ch] = bd + d;
+				Prev[ch] = best;
+			}
+		}
+	}
+	if (Dist[b] >= 1e30f)
+		return 0;
+	cnt = 0;
+	for (k = b; k >= 0; k = Prev[k])
+		cnt++;
+	if (cnt > max)
+		return 0;
+	i = cnt;
+	for (k = b; k >= 0; k = Prev[k])
+		out[--i] = k;
+	return cnt;
+}
+
+static int connect_side(int a, int b)
+{
+	int side;
+	for (side = 0; side < MAX_SIDES_PER_SEGMENT; side++)
+		if (Segments[a].children[side] == b)
+			return side;
+	return -1;
+}
+
+static short Path[MAX_SEGMENTS * 4];
+static v3 Poly[MAX_POLY], Poly2[MAX_POLY * 2];
+static short Poly_seg[MAX_POLY];
+
+// Leg as a polyline through the openings. first: start here instead of at the
+// first segment's centre; last_side >= 0: end on that side of the last segment.
+static int leg_poly(short *p, int n, v3 *first, int last_side, v3 *out, short *oseg)
+{
+	int i, m = 0;
+	out[m] = first ? *first : seg_center(p[0]);
+	oseg[m++] = p[0];
+	for (i = 0; i + 1 < n && m < MAX_POLY - 2; i++) {
+		int side = connect_side(p[i], p[i + 1]);
+		if (side < 0)
+			continue;
+		out[m] = side_center(p[i], side);
+		oseg[m++] = p[i];
+	}
+	out[m] = last_side >= 0 ? side_center(p[n - 1], last_side) : seg_center(p[n - 1]);
+	oseg[m++] = p[n - 1];
+	return m;
+}
+
+static int chaikin(v3 *in, int n, v3 *out)
+{
+	int i, m = 0;
+	out[m++] = in[0];
+	for (i = 0; i + 1 < n; i++) {
+		v3 a = in[i], b = in[i + 1];
+		out[m++] = add(mul(a, 0.75f), mul(b, 0.25f));
+		out[m++] = add(mul(a, 0.25f), mul(b, 0.75f));
+	}
+	out[m++] = in[n - 1];
+	return m;
+}
+
+static int inside(v3 p, int *seg)
+{
+	vms_vector v = vms_of(p);
+	int s = find_point_seg(&v, *seg >= 0 ? *seg : -1);
+	if (s < 0)
+		return 0;
+	*seg = s;
+	return 1;
+}
+
+// Sample a polyline every TRACK_STEP into the track. Returns 0 (and adds
+// nothing) if a sample falls outside the mine.
+static int add_samples(v3 *pl, int n, int seg0, int commit)
+{
+	int i, seg = seg0, start = Track_n, cnt = 0;
+	float carry = 0;
+	for (i = 0; i + 1 < n; i++) {
+		v3 a = pl[i], d = sub(pl[i + 1], pl[i]);
+		float l = len(d), t;
+		if (l < 1e-4f)
+			continue;
+		for (t = carry; t < l; t += TRACK_STEP) {
+			v3 p = add(a, mul(d, t / l));
+			if (!inside(p, &seg)) {
+				Track_n = start;
+				return 0;
+			}
+			if (commit) {
+				if (Track_n >= MAX_TRACK)
+					return 1;
+				Track[Track_n].pos = vms_of(p);
+				Track[Track_n].seg = seg;
+				Track_n++;
+			}
+			cnt++;
+		}
+		carry = t - l;
+	}
+	if (commit && Track_n < MAX_TRACK) {
+		v3 p = pl[n - 1];
+		int s = seg;
+		if (inside(p, &s)) {
+			Track[Track_n].pos = vms_of(p);
+			Track[Track_n].seg = s;
+			Track_n++;
+		}
+	}
+	return 1;
+}
+
+// Smooth a polyline as much as stays inside the mine, then sample it.
+static void add_leg(v3 *pl, int n, int seg0)
+{
+	int it;
+	for (it = 3; it >= 0; it--) {
+		int m = n, k;
+		static v3 a[MAX_POLY * 16], b[MAX_POLY * 16];
+		memcpy(a, pl, n * sizeof(v3));
+		for (k = 0; k < it && m * 2 + 2 < MAX_POLY * 16; k++) {
+			m = chaikin(a, m, b);
+			memcpy(a, b, m * sizeof(v3));
+		}
+		if (add_samples(a, m, seg0, 0) || it == 0) {
+			add_samples(a, m, seg0, 1);
+			return;
+		}
+	}
+}
+
+static fix free_room(rail_pt *t, vms_vector *dir)
+{
+	fvi_query fq;
+	fvi_info hit;
+	vms_vector p1;
+	vm_vec_scale_add(&p1, &t->pos, dir, fl2f(EXT_MAX));
+	fq.p0 = &t->pos;
+	fq.startseg = t->seg;
+	fq.p1 = &p1;
+	fq.rad = 0;
+	fq.thisobjnum = -1;
+	fq.ignore_obj_list = NULL;
+	fq.flags = 0;
+	if (find_vector_intersection(&fq, &hit) == HIT_NONE)
+		return fl2f(EXT_MAX);
+	return vm_vec_dist(&hit.hit_pnt, &t->pos);
+}
+
+static void build_frames(void)
+{
+	int i, k;
+	v3 up;
+	static v3 F[MAX_TRACK], U[MAX_TRACK];
+	vms_vector su;
+
+	for (i = 0; i < Track_n; i++) {
+		int a = i > 2 ? i - 2 : 0, b = i + 2 < Track_n ? i + 2 : Track_n - 1;
+		v3 d = sub(v3_of(&Track[b].pos), v3_of(&Track[a].pos));
+		if (len(d) < 1e-3f)
+			d = i ? F[i - 1] : (v3){ 0, 0, 1 };
+		F[i] = norm(d);
+	}
+	// Turn-around samples sit on one spot: give them directions swinging
+	// from the way in to the way out.
+	for (i = 0; i < Track_n; i++) {
+		int j = i;
+		while (j + 1 < Track_n && vm_vec_dist_quick(&Track[j + 1].pos, &Track[i].pos) < F1_0 / 64)
+			j++;
+		if (j - i >= 3) {
+			v3 f0 = i > 0 ? F[i - 1] : F[i], f1 = j + 1 < Track_n ? F[j + 1] : F[j];
+			float c = dot(f0, f1), ang;
+			v3 w = sub(f1, mul(f0, c));
+			if (len(w) < 1e-3f) {
+				seg_up(&Segments[Track[i].seg], &su);
+				w = cross(v3_of(&su), f0);
+			}
+			w = norm(w);
+			ang = acosf(c > 1 ? 1 : c < -1 ? -1 : c);
+			for (k = i; k <= j; k++) {
+				float t = (float)(k - i) / (float)(j - i) * ang;
+				F[k] = norm(add(mul(f0, cosf(t)), mul(w, sinf(t))));
+			}
+			i = j;
+		}
+	}
+	up = (v3){ 0, 1, 0 };
+	if (fabsf(F[0].y) > 0.85f) {
+		seg_up(&Segments[Track[0].seg], &su);
+		up = v3_of(&su);
+	}
+	for (i = 0; i < Track_n; i++) {
+		v3 f = F[i], segup;
+		up = sub(up, mul(f, dot(up, f)));
+		if (len(up) < 1e-3f)
+			up = norm(cross(f, (v3){ 1, 0, 0 }));
+		up = norm(up);
+		// Descent's mines are built floor by floor: keep the world's up
+		// wherever the track isn't climbing steeply (shafts carry theirs)
+		segup = (v3){ 0, 1, 0 };
+		if (fabsf(f.y) < 0.85f) {
+			float k = fabsf(f.y) < 0.6f ? 0.12f : 0.04f;
+			segup = norm(sub(segup, mul(f, dot(segup, f))));
+			up = norm(add(mul(up, 1.0f - k), mul(segup, k)));
+		}
+		U[i] = up;
+	}
+	// soften the up vector's wobble
+	for (i = 0; i < Track_n; i++) {
+		v3 s = { 0, 0, 0 }, f = F[i];
+		for (k = i - 8; k <= i + 8; k++)
+			if (k >= 0 && k < Track_n)
+				s = add(s, U[k]);
+		s = sub(s, mul(f, dot(s, f)));
+		if (len(s) < 1e-3f)
+			s = U[i];
+		s = norm(s);
+		Track[i].f = vms_of(f);
+		Track[i].u = vms_of(s);
+		Track[i].r = vms_of(cross(s, f));
+	}
+	for (i = 0; i < Track_n; i++) {
+		vms_vector d[4];
+		d[0] = Track[i].r;
+		d[1] = Track[i].r; vm_vec_negate(&d[1]);
+		d[2] = Track[i].u;
+		d[3] = Track[i].u; vm_vec_negate(&d[3]);
+		for (k = 0; k < 4; k++)
+			Track[i].ext[k] = free_room(&Track[i], &d[k]);
+	}
+	// what's close ahead or behind limits the room here too, so walls don't
+	// pop in
+	{
+		static fix e[MAX_TRACK][4];
+		for (i = 0; i < Track_n; i++)
+			for (k = 0; k < 4; k++) {
+				int j;
+				fix m = Track[i].ext[k];
+				for (j = i - 5; j <= i + 5; j++)
+					if (j >= 0 && j < Track_n && Track[j].ext[k] < m)
+						m = Track[j].ext[k];
+				e[i][k] = m;
+			}
+		for (i = 0; i < Track_n; i++)
+			for (k = 0; k < 4; k++)
+				Track[i].ext[k] = e[i][k];
+	}
+	Track[0].dist = 0;
+	for (i = 1; i < Track_n; i++) {
+		fix d = vm_vec_dist(&Track[i].pos, &Track[i - 1].pos);
+		if (d < F1_0)
+			d = fl2f(TRACK_STEP);	// (turning on the spot still takes time)
+		Track[i].dist = Track[i - 1].dist + d;
+	}
+}
+
+static void find_portals(void)
+{
+	int i;
+	N_portals = 0;
+	for (i = 1; i < Track_n && N_portals < MAX_PORTALS; i++) {
+		int a = Track[i - 1].seg, b = Track[i].seg, side, w;
+		if (a == b)
+			continue;
+		side = connect_side(a, b);
+		if (side < 0)
+			continue;
+		w = Segments[a].sides[side].wall_num;
+		if (w < 0)
+			continue;
+		Portals[N_portals].dist = Track[i].dist;
+		Portals[N_portals].seg = a;
+		Portals[N_portals].side = side;
+		Portals[N_portals].wall = w;
+		Portals[N_portals].done = 0;
+		N_portals++;
+		// a force field on the track is gone
+		if (Walls[w].type == WALL_CLOSED) {
+			int cs = find_connect_side(&Segments[a], &Segments[b]);
+			Walls[w].type = WALL_OPEN;
+			if (cs >= 0 && Segments[b].sides[cs].wall_num >= 0)
+				Walls[Segments[b].sides[cs].wall_num].type = WALL_OPEN;
+		}
+	}
+}
+
+// Nearest track sample for every segment (by hops through open sides).
+static void map_segments(void)
+{
+	static short queue[MAX_SEGMENTS];
+	int head = 0, tail = 0, i;
+	for (i = 0; i <= Highest_segment_index; i++)
+		Seg_track[i] = -1;
+	Segs_on_track = 0;
+	for (i = 0; i < Track_n; i++)
+		if (Seg_track[Track[i].seg] < 0) {
+			Seg_track[Track[i].seg] = i;
+			queue[tail++] = Track[i].seg;
+			Segs_on_track++;
+		}
+	while (head < tail) {
+		int s = queue[head++], side;
+		for (side = 0; side < MAX_SIDES_PER_SEGMENT; side++) {
+			int ch = Segments[s].children[side];
+			if (ch >= 0 && Seg_track[ch] < 0) {
+				Seg_track[ch] = Seg_track[s];
+				queue[tail++] = ch;
+			}
+		}
+	}
+}
+
+// Keys are gone: doors need none, and no key lies anywhere or drops.
+static void remove_keys(void)
+{
+	int i;
+	for (i = 0; i < Num_walls; i++) {
+		int j, reactor_lock = 0;
+		for (j = 0; j < ControlCenterTriggers.num_links; j++)
+			if (Segments[ControlCenterTriggers.seg[j]].sides[ControlCenterTriggers.side[j]].wall_num == i)
+				reactor_lock = 1;
+		if (Walls[i].type == WALL_DOOR) {
+			Walls[i].keys = KEY_NONE;
+			if (!reactor_lock)
+				Walls[i].flags &= ~WALL_DOOR_LOCKED;
+		}
+	}
+	for (i = 0; i <= Highest_object_index; i++) {
+		object *o = &Objects[i];
+		if (o->type == OBJ_POWERUP && (o->id == POW_KEY_BLUE || o->id == POW_KEY_RED || o->id == POW_KEY_GOLD))
+			o->flags |= OF_SHOULD_BE_DEAD;
+		if (o->type == OBJ_ROBOT && o->contains_type == OBJ_POWERUP &&
+			(o->contains_id == POW_KEY_BLUE || o->contains_id == POW_KEY_RED || o->contains_id == POW_KEY_GOLD))
+			o->contains_count = 0;
+	}
+}
+
+static int key_seg(int id)
+{
+	int i;
+	for (i = 0; i <= Highest_object_index; i++) {
+		object *o = &Objects[i];
+		if (o->type == OBJ_POWERUP && o->id == id)
+			return o->segnum;
+		if (o->type == OBJ_ROBOT && o->contains_type == OBJ_POWERUP && o->contains_id == id && o->contains_count > 0)
+			return o->segnum;
+	}
+	return -1;
+}
+
+#define MAX_WAY 40
+static int Turns;
+
+static void add_turn(void)
+{
+	int k;
+	for (k = 0; k < TURN_POINTS && Track_n > 0 && Track_n < MAX_TRACK; k++, Track_n++)
+		Track[Track_n] = Track[Track_n - 1];
+}
+
+// One stretch of the route, without turning back, into the track. last_side:
+// end on that side of the last segment (the exit). at_target: stop short of
+// the reactor / boss, facing it.
+static void add_piece(short *p, int n, int last_side, int at_target)
+{
+	int m = leg_poly(p, n, NULL, last_side, Poly, Poly_seg);
+	if (at_target && Target_obj >= 0 && m > 1) {
+		v3 tp = v3_of(&Objects[Target_obj].pos);
+		float keep = f2fl(Objects[Target_obj].size) * 2.5f + 18.0f;
+		while (m > 2 && len(sub(Poly[m - 2], tp)) < keep)
+			m--;
+		if (len(sub(Poly[m - 1], tp)) < keep) {
+			v3 d = norm(sub(Poly[m - 1], Poly[m - 2]));
+			float back = keep - len(sub(Poly[m - 1], tp));
+			int s = Poly_seg[m - 1];
+			v3 q = sub(Poly[m - 1], mul(d, back));
+			if (inside(q, &s))
+				Poly[m - 1] = q;
+		}
+	}
+	if (m < 2) {
+		Poly[1] = Poly[0];
+		m = 2;
+	}
+	add_leg(Poly, m, p[0]);
+}
+
+static void rails_build(void)
+{
+	int i, n, start, target_seg = -1;
+	int way[MAX_WAY], n_way = 0;
+	v3 hold_pos;
+	int hold_seg;
+
+	Track_n = 0;
+	N_portals = 0;
+	Hold_index = -1;
+	Target_obj = -1;
+	Target_type = 0;
+	Exit_seg = Exit_side = -1;
+	Legs = 0;
+	Turns = 0;
+	memset(Used, 0, sizeof(Used));
+	memset(Behind, 0, sizeof(Behind));
+	for (i = 0; i <= Highest_segment_index; i++)
+		Centers[i] = seg_center(i);
+
+	start = ConsoleObject->segnum;
+	way[n_way++] = start;
+	{
+		int keys[3] = { POW_KEY_BLUE, POW_KEY_RED, POW_KEY_GOLD };
+		for (i = 0; i < 3; i++) {
+			int s = key_seg(keys[i]);
+			if (s >= 0)
+				way[n_way++] = s;
+		}
+	}
+	for (i = 0; i <= Highest_object_index; i++) {
+		object *o = &Objects[i];
+		if (o->type == OBJ_CNTRLCEN) {
+			Target_obj = i;
+			Target_type = 1;
+			break;
+		}
+	}
+	if (Target_obj < 0)
+		for (i = 0; i <= Highest_object_index; i++) {
+			object *o = &Objects[i];
+			if (o->type == OBJ_ROBOT && Robot_info[o->id].boss_flag) {
+				Target_obj = i;
+				Target_type = 2;
+				break;
+			}
+		}
+	for (i = 0; i < Num_walls; i++)
+		if (Walls[i].trigger >= 0 && (Triggers[Walls[i].trigger].flags & TRIGGER_EXIT)) {
+			Exit_seg = Walls[i].segnum;
+			Exit_side = Walls[i].sidenum;
+			break;
+		}
+	if (Target_obj >= 0) {
+		Target_sig = Objects[Target_obj].signature;
+		target_seg = Objects[Target_obj].segnum;
+		way[n_way++] = target_seg;
+	} else if (Exit_seg >= 0)
+		way[n_way++] = Exit_seg;
+	remove_keys();
+
+	// Hostages: each visited where it adds the least flying (before the target).
+	for (i = 0; i <= Highest_object_index && n_way < MAX_WAY; i++) {
+		object *o = &Objects[i];
+		int j, best_j = -1, last = Target_obj >= 0 ? n_way - 1 : n_way;
+		float best = 1e30f;
+		if (o->type != OBJ_HOSTAGE)
+			continue;
+		for (j = 1; j <= last; j++) {
+			v3 c = Centers[o->segnum], pa = Centers[way[j - 1]];
+			float add_len = len(sub(c, pa));
+			if (j < n_way)
+				add_len += len(sub(Centers[way[j]], c)) - len(sub(Centers[way[j]], pa));
+			if (add_len < best) {
+				best = add_len;
+				best_j = j;
+			}
+		}
+		if (best_j < 0)
+			continue;
+		memmove(&way[best_j + 1], &way[best_j], (n_way - best_j) * sizeof(way[0]));
+		way[best_j] = o->segnum;
+		n_way++;
+	}
+
+	// Leg 1: start, keys and hostages, target. The way back out of a dead
+	// end (a key room) is flown too, after turning round in it.
+	n = 0;
+	Path[n++] = start;
+	Used[start] = 1;
+	for (i = 1; i < n_way; i++) {
+		static short tmp[MAX_SEGMENTS];
+		int k, m;
+		if (way[i] == Path[n - 1])
+			continue;
+		m = route(Path[n - 1], way[i], tmp, MAX_SEGMENTS);
+		for (k = 1; k < m && n < MAX_SEGMENTS * 4; k++) {
+			Path[n++] = tmp[k];
+			Used[tmp[k]] = 1;
+		}
+	}
+	{
+		int a0 = 0, k;
+		int end_side = (Target_obj < 0 && Exit_seg >= 0 && Path[n - 1] == Exit_seg) ? Exit_side : -1;
+		for (k = 1; k < n; k++) {
+			int reverse = k + 1 < n && Path[k - 1] == Path[k + 1];
+			if (!reverse && k != n - 1)
+				continue;
+			add_piece(&Path[a0], k - a0 + 1, k == n - 1 ? end_side : -1, k == n - 1);
+			if (reverse) {
+				add_turn();
+				Turns++;
+			}
+			a0 = k;
+		}
+		if (n == 1)
+			add_piece(Path, 1, end_side, 1);
+		Legs = 1;
+	}
+	if (Track_n < 2) {
+		platform_log("rails: no track (start seg %d)", start);
+		Track_n = 0;
+		return;
+	}
+	hold_pos = v3_of(&Track[Track_n - 1].pos);
+	hold_seg = Track[Track_n - 1].seg;
+	if (Target_obj >= 0)
+		Hold_index = Track_n - 1;
+
+	// Leg 2: on to the exit.
+	if (Exit_seg >= 0 && Target_obj >= 0) {
+		n = route(hold_seg, Exit_seg, Path, MAX_SEGMENTS);
+		if (n > 0) {
+			int m = leg_poly(Path, n, &hold_pos, Exit_side, Poly, Poly_seg);
+			add_turn();		// turn on the spot
+			add_leg(Poly, m, hold_seg);
+			Legs = 2;
+		}
+	}
+	build_frames();
+	find_portals();
+	map_segments();
+	platform_log("rails: level %d: %d samples, %.0f units, %d legs, %d turns, target %s, exit %s, %d of %d segments on track",
+		Current_level_num, Track_n, f2fl(Track[Track_n - 1].dist), Legs, Turns,
+		Target_type == 1 ? "reactor" : Target_type == 2 ? "boss" : "none",
+		Exit_seg >= 0 ? "yes" : "no", Segs_on_track, Highest_segment_index + 1);
+}
+
+void rails_get_info(rails_info *info)
+{
+	memset(info, 0, sizeof(*info));
+	info->points = Track_n;
+	info->legs = Legs;
+	info->hold_index = Hold_index;
+	info->exit_found = Exit_seg >= 0;
+	info->target_type = Target_type;
+	info->length = Track_n ? Track[Track_n - 1].dist : 0;
+	info->leg1_length = Hold_index >= 0 ? Track[Hold_index].dist : info->length;
+	info->segs_on_track = Segs_on_track;
+	info->segs_total = Highest_segment_index + 1;
+}
+
+void rails_level_loaded(void)
+{
+	Need_build = 1;
+	Track_n = 0;
+}
+
+// ---------------------------------------------------------------------------
+// Flight
+
+static int rails_active_sub(void);
+int rails_active(void)
+{
+	static int was = -1;
+	int a = rails_active_sub();
+	if (a != was && getenv("DFOX_RAILS_LOG")) {
+		platform_log("rails: active %d (viewer %d console %d fmode %d endlevel %d dead %d)", a,
+			Viewer ? (int)(Viewer - Objects) : -1, ConsoleObject ? (int)(ConsoleObject - Objects) : -1,
+			Function_mode, Endlevel_sequence, Player_is_dead);
+		was = a;
+	}
+	return a;
+}
+
+static int rails_active_sub(void)
+{
+	static int checked_args = 0;
+	if (!checked_args) {
+		checked_args = 1;
+		if (FindArg("-firstperson"))
+			Rails_enabled = 0;
+	}
+	return Rails_enabled && ConsoleObject && !(Game_mode & GM_MULTI) &&
+		Newdemo_state != ND_STATE_PLAYBACK &&
+		(Viewer == ConsoleObject || (Dead_player_camera && Viewer == Dead_player_camera)) &&
+		Function_mode == FMODE_GAME && !Endlevel_sequence;
+}
+
+static int target_alive(void)
+{
+	object *o;
+	if (Target_obj < 0)
+		return 0;
+	if (Fuelcen_control_center_destroyed)
+		return 0;
+	o = &Objects[Target_obj];
+	return o->signature == Target_sig && o->type != OBJ_NONE && !(o->flags & (OF_SHOULD_BE_DEAD | OF_EXPLODING));
+}
+
+static fix end_dist(void)
+{
+	if (Hold_index >= 0 && target_alive())
+		return Track[Hold_index].dist;
+	return Track[Track_n - 1].dist;
+}
+
+static void set_idx(void)
+{
+	while (Rail_idx + 1 < Track_n && Track[Rail_idx + 1].dist <= Rail_s)
+		Rail_idx++;
+	while (Rail_idx > 0 && Track[Rail_idx].dist > Rail_s)
+		Rail_idx--;
+}
+
+// The track's frame at Rail_s.
+static void frame_at(fix s, vms_vector *pos, vms_matrix *m, int *seg)
+{
+	int i = 0;
+	fix t, span;
+	vms_vector f, u;
+	if (s <= 0) i = 0;
+	else {
+		i = Rail_idx;
+		while (i + 1 < Track_n && Track[i + 1].dist <= s) i++;
+		while (i > 0 && Track[i].dist > s) i--;
+	}
+	if (i + 1 >= Track_n) {
+		*pos = Track[Track_n - 1].pos;
+		f = Track[Track_n - 1].f;
+		u = Track[Track_n - 1].u;
+		*seg = Track[Track_n - 1].seg;
+	} else {
+		span = Track[i + 1].dist - Track[i].dist;
+		t = span > 0 ? fixdiv(s - Track[i].dist, span) : 0;
+		if (t < 0) t = 0;
+		if (t > F1_0) t = F1_0;
+		pos->x = Track[i].pos.x + fixmul(Track[i + 1].pos.x - Track[i].pos.x, t);
+		pos->y = Track[i].pos.y + fixmul(Track[i + 1].pos.y - Track[i].pos.y, t);
+		pos->z = Track[i].pos.z + fixmul(Track[i + 1].pos.z - Track[i].pos.z, t);
+		f.x = Track[i].f.x + fixmul(Track[i + 1].f.x - Track[i].f.x, t);
+		f.y = Track[i].f.y + fixmul(Track[i + 1].f.y - Track[i].f.y, t);
+		f.z = Track[i].f.z + fixmul(Track[i + 1].f.z - Track[i].f.z, t);
+		u.x = Track[i].u.x + fixmul(Track[i + 1].u.x - Track[i].u.x, t);
+		u.y = Track[i].u.y + fixmul(Track[i + 1].u.y - Track[i].u.y, t);
+		u.z = Track[i].u.z + fixmul(Track[i + 1].u.z - Track[i].u.z, t);
+		*seg = Track[i].seg;
+	}
+	vm_vector_2_matrix(m, &f, &u, NULL);
+}
+
+void rails_filter_controls(void)
+{
+	int step;
+	if (!rails_active() || (!Track_n && !Need_build))
+		return;
+	Controls.pitch_time = 0;
+	Controls.heading_time = 0;
+	Controls.bank_time = 0;
+	Controls.sideways_thrust_time = 0;
+	Controls.vertical_thrust_time = 0;
+	Controls.forward_thrust_time = 0;
+	Controls.rear_view_down_count = 0;
+	Controls.rear_view_down_state = 0;
+	Cruise_speed = 0;
+	{	// testing: DFOX_AUTOFIRE=1 holds the trigger, DFOX_SLIDE=1 weaves about
+		static int autofire = -1, slide = -1;
+		if (autofire < 0) {
+			autofire = getenv("DFOX_AUTOFIRE") ? 1 : 0;
+			slide = getenv("DFOX_SLIDE") ? 1 : 0;
+		}
+		if (autofire)
+			Controls.fire_primary_state = 1;
+		if (slide) {
+			int ph = (GameTime >> 15) % 8;
+			keyd_pressed[KEY_D] = ph < 2;
+			keyd_pressed[KEY_A] = ph >= 4 && ph < 6;
+			keyd_pressed[KEY_W] = ph == 1 || ph == 2 || ph == 3;
+			keyd_pressed[KEY_S] = ph == 5 || ph == 6 || ph == 7;
+		}
+	}
+	while ((step = platform_take_weapon_cycle(0)) != 0)
+		do_weapon_select_step(0, step);
+	while ((step = platform_take_weapon_cycle(1)) != 0)
+		do_weapon_select_step(1, step);
+	platform_take_wheel();
+}
+
+static fix approach(fix v, fix target, fix rate)
+{
+	fix d = target - v, k = fixmul(rate, FrameTime);
+	if (k > F1_0) k = F1_0;
+	return v + fixmul(d, k);
+}
+
+static void doors_and_walls(void)
+{
+	int i;
+	for (i = 0; i < N_portals; i++) {
+		rail_portal *pt = &Portals[i];
+		segment *seg = &Segments[pt->seg];
+		wall *w = &Walls[pt->wall];
+		fix ahead = pt->dist - Rail_s;
+		if (ahead < -i2f(4) || ahead > OPEN_AHEAD)
+			continue;
+		if (w->type == WALL_DOOR && !(WALL_IS_DOORWAY(seg, pt->side) & WID_FLY_FLAG)) {
+			// the reactor's own locks stay until it is gone
+			if ((w->flags & WALL_DOOR_LOCKED) && target_alive() && Hold_index >= 0 && pt->dist > Track[Hold_index].dist)
+				continue;
+			w->flags &= ~WALL_DOOR_LOCKED;
+			if (w->linked_wall >= 0)
+				Walls[w->linked_wall].flags &= ~WALL_DOOR_LOCKED;
+			{
+				int cs = find_connect_side(&Segments[seg->children[pt->side]], seg);
+				if (cs >= 0 && Segments[seg->children[pt->side]].sides[cs].wall_num >= 0)
+					Walls[Segments[seg->children[pt->side]].sides[cs].wall_num].flags &= ~WALL_DOOR_LOCKED;
+			}
+			if (w->state != WALL_DOOR_OPENING && w->state != WALL_DOOR_WAITING)
+				wall_open_door(seg, pt->side);
+		} else if (w->type == WALL_BLASTABLE && !(w->flags & WALL_BLASTED) && ahead < BLAST_AHEAD) {
+			wall_destroy(seg, pt->side);
+		}
+	}
+}
+
+// The track sample nearest a point, near where the ship is on the track
+// (the track can pass the same place twice).
+static int nearest_sample(vms_vector *p)
+{
+	int i, best = Rail_idx, a = Rail_idx - 400, b = Rail_idx + 600;
+	fix bd = 0x7fffffff;
+	if (a < 0) a = 0;
+	if (b > Track_n) b = Track_n;
+	for (i = a; i < b; i += 2) {
+		fix d = vm_vec_dist_quick(p, &Track[i].pos);
+		if (d < bd) {
+			bd = d;
+			best = i;
+		}
+	}
+	return best;
+}
+
+static void robots_behind(object *ship, vms_vector *fwd)
+{
+	int i;
+	for (i = 0; i <= Highest_object_index; i++) {
+		object *o = &Objects[i];
+		vms_vector d;
+		int ti;
+		if (o->type != OBJ_ROBOT || i == Target_obj || Robot_info[o->id].boss_flag) {
+			Behind[i] = 0;
+			continue;
+		}
+		if (Behind_sig[i] != o->signature) {
+			Behind_sig[i] = o->signature;
+			Behind[i] = 0;
+		}
+		vm_vec_sub(&d, &o->pos, &ship->pos);
+		ti = vm_vec_dot(&d, fwd) < -o->size ? nearest_sample(&o->pos) : Rail_idx;
+		if (ti < Rail_idx - 6) {
+			if (!Behind[i]) {
+				Behind[i] = 1;
+				Behind_since[i] = GameTime;
+			} else if (GameTime - Behind_since[i] > BEHIND_GONE && vm_vec_mag_quick(&d) > i2f(40)) {
+				o->flags |= OF_SHOULD_BE_DEAD;	// gone, no explosion, no score
+			}
+			Ai_local_info[i].next_fire = F1_0;
+		} else
+			Behind[i] = 0;
+	}
+}
+
+int rails_robot_may_fire(object *robot)
+{
+	int i = robot - Objects;
+	if (!rails_active() || i < 0 || i >= MAX_OBJECTS)
+		return 1;
+	return !Behind[i];
+}
+
+// Pickups near the ship ahead drift into it: the player can't turn to get them.
+static void magnet(object *ship, vms_vector *fwd)
+{
+	int i;
+	for (i = 0; i <= Highest_object_index; i++) {
+		object *o = &Objects[i];
+		vms_vector d;
+		fix dist, ahead, step;
+		int s;
+		if (o->type != OBJ_POWERUP && o->type != OBJ_HOSTAGE)
+			continue;
+		vm_vec_sub(&d, &ship->pos, &o->pos);
+		dist = vm_vec_mag_quick(&d);
+		ahead = -vm_vec_dot(&d, fwd);
+		if (dist > i2f(34) || dist < F1_0 || ahead < -i2f(4))
+			continue;
+		step = fixmul(i2f(90), FrameTime);
+		if (step > dist)
+			step = dist;
+		vm_vec_scale(&d, fixdiv(step, dist));
+		vm_vec_add2(&o->pos, &d);
+		s = find_point_seg(&o->pos, o->segnum);
+		if (s < 0) {
+			vm_vec_sub2(&o->pos, &d);
+			continue;
+		}
+		if (s != o->segnum)
+			obj_relink(i, s);
+	}
+}
+
+static void restore_physics(object *obj)
+{
+	if (Saved_drag >= 0) {
+		obj->mtype.phys_info.drag = Saved_drag;
+		obj->mtype.phys_info.flags = Saved_flags;
+		Saved_drag = -1;
+	}
+}
+
+int rails_flying_controls(object *obj)
+{
+	vms_vector tpos, want, d, fwd;
+	vms_matrix m;
+	int tseg;
+	fix in_x = 0, in_y = 0, boost, target_speed, lim;
+	float sx, sy;
+
+	if (Need_build) {
+		Need_build = 0;
+		rails_build();
+		Rail_s = 0;
+		Rail_idx = 0;
+		if (Track_n && obj->segnum >= 0 && Seg_track[obj->segnum] > 0) {	// (a restored game)
+			Rail_idx = Seg_track[obj->segnum];
+			Rail_s = Track[Rail_idx].dist;
+		}
+		Off_x = Off_y = Vel_x = Vel_y = 0;
+		Speed = BASE_SPEED;
+		Exit_fired = 0;
+		Hold_msg = Escape_msg = 0;
+		Was_dead = 0;
+		Ret_x = Ret_y = -1;
+	}
+	if (!Track_n) {
+		restore_physics(obj);
+		return 0;	// no track: the original controls
+	}
+	if (Saved_drag < 0) {
+		Saved_drag = obj->mtype.phys_info.drag;
+		Saved_flags = obj->mtype.phys_info.flags;
+	}
+	obj->mtype.phys_info.drag = 0;
+	obj->mtype.phys_info.flags &= ~(PF_LEVELLING | PF_WIGGLE | PF_TURNROLL);
+
+	// back from a death: a little way back along the track
+	if (Was_dead) {
+		Was_dead = 0;
+		Rail_s = Death_s - i2f(120);
+		if (Rail_s < 0) Rail_s = 0;
+		Rail_idx = 0;
+		set_idx();
+		Off_x = Off_y = Vel_x = Vel_y = 0;
+		frame_at(Rail_s, &tpos, &m, &tseg);
+		obj->pos = tpos;
+		obj_relink(obj - Objects, tseg);
+	}
+
+	// --- speed along the track
+	boost = 0;
+	if (keyd_pressed[KEY_E]) boost += F1_0;
+	if (keyd_pressed[KEY_Q]) boost -= F1_0;
+	target_speed = BASE_SPEED + (boost > 0 ? fixmul(BASE_SPEED, F1_0 * 6 / 10) : boost < 0 ? -fixmul(BASE_SPEED, F1_0 / 2) : 0);
+	if (Hold_index >= 0 && !target_alive() && Rail_s >= Track[Hold_index].dist && Fuelcen_seconds_left > 0) {
+		// escape: fast enough to make the exit with time to spare
+		fix left = Track[Track_n - 1].dist - Rail_s;
+		fix need = fixdiv(left, i2f(Fuelcen_seconds_left) * 55 / 100 + F1_0);
+		if (need > target_speed) target_speed = need;
+		if (target_speed > BASE_SPEED * 3) target_speed = BASE_SPEED * 3;
+		if (!Escape_msg) {
+			Escape_msg = 1;
+			HUD_init_message("Get to the exit!");
+		}
+	}
+	Speed = approach(Speed, target_speed, i2f(3));
+	Rail_s += fixmul(Speed, FrameTime);
+	lim = end_dist();
+	if (Rail_s >= lim) {
+		Rail_s = lim;
+		if (Hold_index >= 0 && target_alive() && !Hold_msg) {
+			Hold_msg = 1;
+			HUD_init_message(Target_type == 2 ? "Destroy the boss!" : "Destroy the reactor!");
+		}
+	}
+	set_idx();
+	frame_at(Rail_s, &tpos, &m, &tseg);
+	fwd = m.fvec;
+
+	// --- sliding inside the tunnel
+	{
+		int kx = (keyd_pressed[KEY_D] || keyd_pressed[KEY_RIGHT]) - (keyd_pressed[KEY_A] || keyd_pressed[KEY_LEFT]);
+		int ky = (keyd_pressed[KEY_W] || keyd_pressed[KEY_UP]) - (keyd_pressed[KEY_S] || keyd_pressed[KEY_DOWN]);
+		in_x = i2f(kx);
+		in_y = i2f(ky);
+		if (platform_gamepad_stick(0, &sx, &sy)) {
+			in_x += fl2f(sx);
+			in_y -= fl2f(sy);
+		}
+		if (Rails_invert_y)
+			in_y = -in_y;
+		if (in_x > F1_0) in_x = F1_0;
+		if (in_x < -F1_0) in_x = -F1_0;
+		if (in_y > F1_0) in_y = F1_0;
+		if (in_y < -F1_0) in_y = -F1_0;
+	}
+	Vel_x = approach(Vel_x, fixmul(in_x, LAT_SPEED), i2f(9));
+	Vel_y = approach(Vel_y, fixmul(in_y, LAT_SPEED), i2f(9));
+	Off_x += fixmul(Vel_x, FrameTime);
+	Off_y += fixmul(Vel_y, FrameTime);
+	{
+		rail_pt *t = &Track[Rail_idx];
+		fix r = obj->size + SHIP_MARGIN;
+		fix maxr = t->ext[0] - r, minr = -(t->ext[1] - r);
+		fix maxu = t->ext[2] - r, minu = -(t->ext[3] - r);
+		if (maxr < 0) maxr = 0;
+		if (minr > 0) minr = 0;
+		if (maxu < 0) maxu = 0;
+		if (minu > 0) minu = 0;
+		if (Off_x > maxr) { Off_x = maxr; if (Vel_x > 0) Vel_x = 0; }
+		if (Off_x < minr) { Off_x = minr; if (Vel_x < 0) Vel_x = 0; }
+		if (Off_y > maxu) { Off_y = maxu; if (Vel_y > 0) Vel_y = 0; }
+		if (Off_y < minu) { Off_y = minu; if (Vel_y < 0) Vel_y = 0; }
+	}
+	want = tpos;
+	vm_vec_scale_add2(&want, &m.rvec, Off_x);
+	vm_vec_scale_add2(&want, &m.uvec, Off_y);
+
+	// --- move there through the physics (so pickups, bumps and triggers work)
+	vm_vec_sub(&d, &want, &obj->pos);
+	if (vm_vec_mag_quick(&d) > i2f(40)) {	// far off (stuck, or put back): jump
+		obj->pos = tpos;
+		obj_relink(obj - Objects, tseg);
+		Off_x = Off_y = Vel_x = Vel_y = 0;
+		vm_vec_zero(&d);
+	}
+	if (FrameTime > 0)
+		vm_vec_copy_scale(&obj->mtype.phys_info.velocity, &d, fixdiv(F1_0, FrameTime));
+	vm_vec_zero(&obj->mtype.phys_info.thrust);
+	vm_vec_zero(&obj->mtype.phys_info.rotthrust);
+	vm_vec_zero(&obj->mtype.phys_info.rotvel);
+
+	// --- the ship leans into its sliding and banks
+	{
+		vms_vector f = m.fvec, u = m.uvec;
+		fix lx = fixdiv(Vel_x, i2f(160)), ly = fixdiv(Vel_y, i2f(160));
+		vm_vec_scale_add2(&f, &m.rvec, lx);
+		vm_vec_scale_add2(&f, &m.uvec, ly);
+		vm_vec_scale_add2(&u, &m.rvec, -fixdiv(Vel_x, i2f(110)));
+		vm_vec_normalize_quick(&f);
+		vm_vector_2_matrix(&obj->orient, &f, &u, NULL);
+	}
+
+	doors_and_walls();
+	robots_behind(obj, &fwd);
+	magnet(obj, &fwd);
+
+	{	// testing: DFOX_RAILS_LOG=1 logs where the ship is every 2 seconds
+		static int log_on = -1;
+		static fix last;
+		if (log_on < 0)
+			log_on = getenv("DFOX_RAILS_LOG") ? 1 : 0;
+		if (log_on && (GameTime - last > F1_0 * 2 || GameTime < last)) {
+			last = GameTime;
+			platform_log("rails: t=%.1f s=%.0f/%.0f idx=%d seg=%d off=%.0f,%.0f speed=%.0f hold=%d target=%d shields=%.0f",
+				f2fl(GameTime), f2fl(Rail_s), f2fl(Track[Track_n - 1].dist), Rail_idx, obj->segnum,
+				f2fl(Off_x), f2fl(Off_y), f2fl(Speed), Hold_index, target_alive(), f2fl(Players[Player_num].shields));
+		}
+	}
+
+	// --- the exit
+	if (!Exit_fired && Exit_seg >= 0 && Rail_s >= Track[Track_n - 1].dist - i2f(3) && !target_alive()) {
+		Exit_fired = 1;
+		check_trigger(&Segments[Exit_seg], Exit_side, obj - Objects);
+	}
+	return 1;
+}
+
+// Remember where the ship died, to put it back nearby.
+void rails_note_death(void)
+{
+	Death_s = Rail_s;
+	Was_dead = 1;
+}
+
+// ---------------------------------------------------------------------------
+// Camera and crosshair
+
+int rails_camera(vms_vector *eye, vms_matrix *m, int *seg)
+{
+	object *p = ConsoleObject;
+	vms_vector want, look, dir, tpos;
+	vms_matrix tm;
+	int tseg;
+	fvi_query fq;
+	fvi_info hit;
+
+	if (!rails_active() || !Track_n || Player_is_dead || Viewer != ConsoleObject)
+		return 0;
+	frame_at(Rail_s, &tpos, &tm, &tseg);
+	// behind and above the ship, drawn back towards the track's middle so the
+	// ship moves about the screen
+	want = p->pos;
+	vm_vec_scale_add2(&want, &tm.fvec, -CAM_BACK);
+	vm_vec_scale_add2(&want, &tm.uvec, CAM_UP);
+	vm_vec_scale_add2(&want, &tm.rvec, -fixmul(Off_x, F1_0 * 35 / 100));
+	vm_vec_scale_add2(&want, &tm.uvec, -fixmul(Off_y, F1_0 * 35 / 100));
+	fq.p0 = &p->pos;
+	fq.startseg = p->segnum;
+	fq.p1 = &want;
+	fq.rad = p->size / 4;
+	fq.thisobjnum = p - Objects;
+	fq.ignore_obj_list = NULL;
+	fq.flags = 0;
+	find_vector_intersection(&fq, &hit);
+	*eye = hit.hit_pnt;
+	*seg = hit.hit_seg >= 0 ? hit.hit_seg : p->segnum;
+	look = p->pos;
+	vm_vec_scale_add2(&look, &tm.fvec, i2f(60));
+	vm_vec_scale_add2(&look, &tm.rvec, -fixmul(Off_x, F1_0 / 2));
+	vm_vec_scale_add2(&look, &tm.uvec, -fixmul(Off_y, F1_0 / 2) + CAM_UP / 2);
+	vm_vec_sub(&dir, &look, eye);
+	vm_vector_2_matrix(m, &dir, &tm.uvec, NULL);
+	Cam_eye = *eye;
+	return 1;
+}
+
+static int project(vms_vector *p, int *sx, int *sy)
+{
+	g3s_point pt;
+	g3_rotate_point(&pt, p);
+	if (pt.p3_z <= F1_0)
+		return 0;
+	g3_project_point(&pt);
+	if (pt.p3_flags & PF_OVERFLOW)
+		return 0;
+	*sx = f2i(pt.p3_sx);
+	*sy = f2i(pt.p3_sy);
+	return 1;
+}
+
+// After the 3D view is drawn (its projection still set): where the
+// crosshair points, and the robot it is on.
+void rails_after_render(void)
+{
+	object *ship = ConsoleObject;
+	int cx = grd_curcanv->cv_bitmap.bm_x, cy = grd_curcanv->cv_bitmap.bm_y;
+	int w = grd_curcanv->cv_bitmap.bm_w, h = grd_curcanv->cv_bitmap.bm_h;
+	vms_vector ahead, ray, end;
+	vms_matrix tm;
+	int tseg, i, best = -1;
+	fix best_d;
+	float sx, sy;
+
+	if (!rails_active() || !Track_n || Player_is_dead)
+		return;
+	if (!project(&ship->pos, &Ship_sx, &Ship_sy))
+		Ship_sx = Ship_sy = -1;
+	frame_at(Rail_s, &ahead, &tm, &tseg);
+	ahead = ship->pos;
+	vm_vec_scale_add2(&ahead, &tm.fvec, i2f(120));
+	if (!project(&ahead, &Ahead_sx, &Ahead_sy)) {
+		Ahead_sx = w / 2;
+		Ahead_sy = h / 2;
+	}
+	Ahead_sx += cx;
+	Ahead_sy += cy;
+	if (Ret_x < 0) {
+		Ret_x = Ahead_sx;
+		Ret_y = Ahead_sy;
+		Ret_fx = i2f(Ret_x);
+		Ret_fy = i2f(Ret_y);
+	}
+
+	// move the crosshair: the mouse puts it where it is; the right stick
+	// pushes it, and when let go it drifts back to straight ahead
+	if (!platform_gamepad_in_use()) {
+		platform_get_mouse(&Ret_x, &Ret_y);
+		Ret_fx = i2f(Ret_x);
+		Ret_fy = i2f(Ret_y);
+	} else {
+		fix ft = FrameTime > F1_0 / 10 ? F1_0 / 10 : FrameTime;
+		if (platform_gamepad_stick(1, &sx, &sy)) {
+			Ret_fx += fixmul(fl2f(sx) * w, ft) * 11 / 10;
+			Ret_fy += fixmul(fl2f(sy) * h, ft) * 11 / 10;
+			Pad_idle = 0;
+		} else {
+			Pad_idle += ft;
+			if (Pad_idle > F1_0 / 2) {
+				Ret_fx += fixmul(i2f(Ahead_sx) - Ret_fx, ft * 3);
+				Ret_fy += fixmul(i2f(Ahead_sy) - Ret_fy, ft * 3);
+			}
+		}
+		Ret_x = f2i(Ret_fx);
+		Ret_y = f2i(Ret_fy);
+	}
+	if (Ret_x < cx) Ret_x = cx;
+	if (Ret_x > cx + w - 1) Ret_x = cx + w - 1;
+	if (Ret_y < cy) Ret_y = cy;
+	if (Ret_y > cy + h - 1) Ret_y = cy + h - 1;
+	Ret_fx = i2f(Ret_x);
+	Ret_fy = i2f(Ret_y);
+
+	// the point under the crosshair: first wall along the ray from the eye
+	g3_point_2_vec(&ray, Ret_x - cx, Ret_y - cy);
+	vm_vec_scale_add(&end, &Cam_eye, &ray, i2f(900));
+	{
+		fvi_query fq;
+		fvi_info hit;
+		int eseg = find_point_seg(&Cam_eye, ship->segnum);
+		Aim_valid = 0;
+		if (eseg >= 0) {
+			fq.p0 = &Cam_eye;
+			fq.startseg = eseg;
+			fq.p1 = &end;
+			fq.rad = 0;
+			fq.thisobjnum = ship - Objects;
+			fq.ignore_obj_list = NULL;
+			fq.flags = FQ_TRANSWALL;
+			find_vector_intersection(&fq, &hit);
+			Aim_point = hit.hit_pnt;
+			Aim_valid = 1;
+		}
+	}
+
+	// aim assist: a robot drawn close to the crosshair
+	Lock_obj = -1;
+	if (Rails_aim_assist) {
+		best_d = i2f(w / 22 + 8);
+		for (i = 0; i <= Highest_object_index; i++) {
+			object *o = &Objects[i];
+			int ox, oy;
+			fix dd;
+			if ((o->type != OBJ_ROBOT && o->type != OBJ_CNTRLCEN) || (o->flags & (OF_SHOULD_BE_DEAD | OF_EXPLODING)))
+				continue;
+			if (o->type == OBJ_ROBOT && Behind[i])
+				continue;
+			if (vm_vec_dist_quick(&o->pos, &ship->pos) > i2f(500))
+				continue;
+			if (!project(&o->pos, &ox, &oy))
+				continue;
+			ox += cx;
+			oy += cy;
+			dd = i2f(abs(ox - Ret_x) + abs(oy - Ret_y));
+			if (dd < best_d) {
+				fvi_query fq;
+				fvi_info hit;
+				fq.p0 = &ship->pos;
+				fq.startseg = ship->segnum;
+				fq.p1 = &o->pos;
+				fq.rad = 0;
+				fq.thisobjnum = ship - Objects;
+				fq.ignore_obj_list = NULL;
+				fq.flags = FQ_TRANSWALL;
+				if (find_vector_intersection(&fq, &hit) != HIT_NONE)
+					continue;
+				best_d = dd;
+				best = i;
+			}
+		}
+		if (best >= 0) {
+			Lock_obj = best;
+			Lock_sig = Objects[best].signature;
+		}
+	}
+	(void)tseg;
+}
+
+void rails_aim(object *obj, vms_vector *pos, int segnum, vms_vector *dir)
+{
+	vms_vector to;
+	(void)segnum;
+	if (!rails_active() || obj != ConsoleObject || !Track_n)
+		return;
+	if (Lock_obj >= 0 && Objects[Lock_obj].signature == Lock_sig && Objects[Lock_obj].type != OBJ_NONE)
+		vm_vec_sub(&to, &Objects[Lock_obj].pos, pos);
+	else if (Aim_valid)
+		vm_vec_sub(&to, &Aim_point, pos);
+	else
+		return;
+	// never backwards
+	if (vm_vec_dot(&to, &obj->orient.fvec) <= 0 || vm_vec_mag_quick(&to) < i2f(4))
+		return;
+	vm_vec_normalize_quick(&to);
+	*dir = to;
+}
+
+void rails_draw_hud(void)
+{
+	int x = Ret_x, y = Ret_y, s, g, i;
+	if (!rails_active() || !Track_n || Player_is_dead || x < 0)
+		return;
+	s = grd_curcanv->cv_bitmap.bm_w / 60 + 4;	// arm length
+	g = s / 3 + 1;					// gap
+	if (Lock_obj >= 0)
+		gr_setcolor(gr_getcolor(31, 8, 6));
+	else
+		gr_setcolor(gr_getcolor(8, 31, 8));
+	for (i = 0; i < 2; i++) {
+		int t = i;	// thickness
+		gr_rect(x - s, y - t, x - g, y + t);
+		gr_rect(x + g, y - t, x + s, y + t);
+		gr_rect(x - t, y - s, x + t, y - g);
+		gr_rect(x - t, y + g, x + t, y + s);
+	}
+	// where the ship's nose points, faint
+	if (Ahead_sx >= 0 && (abs(Ahead_sx - x) > s || abs(Ahead_sy - y) > s)) {
+		gr_setcolor(gr_getcolor(6, 16, 6));
+		gr_rect(Ahead_sx - 1, Ahead_sy - 1, Ahead_sx + 1, Ahead_sy + 1);
+	}
+	if (Hold_index >= 0 && target_alive() && Rail_s >= Track[Hold_index].dist - i2f(2)) {
+		int w, h, aw;
+		const char *txt = Target_type == 2 ? "DESTROY THE BOSS" : "DESTROY THE REACTOR";
+		gr_set_curfont(GAME_FONT);
+		gr_set_fontcolor(gr_getcolor(31, 24, 0), -1);
+		gr_get_string_size((char *)txt, &w, &h, &aw);
+		gr_printf((grd_curcanv->cv_bitmap.bm_w - w) / 2, grd_curcanv->cv_bitmap.bm_h / 6, "%s", txt);
+	}
+}

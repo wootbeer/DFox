@@ -1,0 +1,84 @@
+apply plugin: 'com.android.application'
+
+// Release signing, as in Descent GX: put the keystore's location and
+// passwords in android/keystore.properties (git-ignored; keys storeFile,
+// storePassword, keyAlias, keyPassword). Without it, builds are signed with
+// the debug key in this folder (dfox-debug.keystore, password "android"),
+// which is in git on purpose so every build can install over the last one.
+def keystorePropertiesFile = rootProject.file("keystore.properties")
+def keystoreProperties = new Properties()
+def hasReleaseSigning = keystorePropertiesFile.exists()
+if (hasReleaseSigning) {
+	keystoreProperties.load(new FileInputStream(keystorePropertiesFile))
+}
+
+android {
+	namespace 'wootbeer.dfox'
+	compileSdk 35
+	ndkVersion "27.3.13750724"
+
+	defaultConfig {
+		applicationId "wootbeer.dfox"
+		minSdk 24
+		targetSdk 35
+		versionCode 1
+		versionName "0.1"
+		externalNativeBuild {
+			cmake {
+				arguments "-DANDROID_SUPPORT_FLEXIBLE_PAGE_SIZES=ON"
+				// Offline: -Pdfox.sdl3Source=/path/to/SDL (a 3.2.24 checkout);
+				// otherwise CMake downloads SDL3.
+				if (project.hasProperty('dfox.sdl3Source')) {
+					arguments "-DDFOX_SDL3_SOURCE=" + project.property('dfox.sdl3Source')
+				}
+				targets "dfox"
+			}
+		}
+		ndk {
+			abiFilters(*rootProject.property('dfox.abis').split(',').collect { it.trim() })
+		}
+	}
+	signingConfigs {
+		shared {
+			storeFile rootProject.file("dfox-debug.keystore")
+			storePassword "android"
+			keyAlias "dfox"
+			keyPassword "android"
+		}
+		if (hasReleaseSigning) {
+			release {
+				storeFile file(keystoreProperties['storeFile'])
+				storePassword keystoreProperties['storePassword']
+				keyAlias keystoreProperties['keyAlias']
+				keyPassword keystoreProperties['keyPassword']
+			}
+		}
+	}
+	buildTypes {
+		debug {
+			signingConfig signingConfigs.shared
+		}
+		release {
+			minifyEnabled false
+			signingConfig hasReleaseSigning ? signingConfigs.release : signingConfigs.shared
+		}
+	}
+	externalNativeBuild {
+		cmake {
+			path "../../CMakeLists.txt"
+			version "3.22.1"
+		}
+	}
+	compileOptions {
+		sourceCompatibility JavaVersion.VERSION_17
+		targetCompatibility JavaVersion.VERSION_17
+	}
+	lint {
+		abortOnError false
+	}
+	applicationVariants.all { variant ->
+		variant.outputs.all { output ->
+			outputFileName = "DFox-${variant.versionName}-${variant.buildType.name}.apk"
+		}
+	}
+}
