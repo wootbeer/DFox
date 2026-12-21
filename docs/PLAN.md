@@ -72,8 +72,9 @@ Android-only.
 1. ~~Engine on PC~~ (from D2D: SDL3 + OpenGL, Windows / Linux / Android).
 2. ~~Track builder and rails flight; level 1 plays start to exit on its own
    with only the trigger held.~~
-3. Every level: the track builds, reaches the reactor and the exit, and a
-   hands-off run (auto-fire) finishes it. Boss levels (7, 27).
+3. ~~Every level: the track builds, reaches the reactor and the exit, and a
+   hands-off run (auto-fire) finishes it. Boss levels (7, 27).~~ All 27
+   levels and the 3 secret levels, 1–4 minutes each.
 4. Set pieces: doors closing behind the ship, scripted ambushes at matcens,
    a boost / brake meter, hit flash and screen shake.
 5. ~~Track report: maps of every level with its track~~
