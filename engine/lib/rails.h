@@ -48,4 +48,10 @@ int platform_take_weapon_cycle(int secondary);	// queued gamepad weapon steps: +
 int platform_gamepad_stick(int stick, float *x, float *y);
 int platform_gamepad_in_use(void);		// gamepad used more recently than the mouse
 
+// tunnel.c: the level rebuilt as one straight tunnel (rails mode)
+void tunnel_level_loaded(void);
+int tunnel_active(void);
+int tunnel_path(vms_vector *out, short *seg, int max);
+int tunnel_reactor_slice(void);
+
 #endif

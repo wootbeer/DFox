@@ -135,7 +135,6 @@ static short Guide_x[GUIDE_DOTS], Guide_y[GUIDE_DOTS];
 static int N_guide;
 
 // Robots behind the ship
-static fix Behind_since[MAX_OBJECTS];
 static int Behind_sig[MAX_OBJECTS];
 static char Behind[MAX_OBJECTS];
 
@@ -146,7 +145,6 @@ static char Behind[MAX_OBJECTS];
 #define CAM_UP		i2f(7)
 #define OPEN_AHEAD	i2f(110)
 #define BLAST_AHEAD	i2f(14)
-#define BEHIND_GONE	(F1_0 * 3 / 2)
 #define ENERGY_FLOOR	i2f(25)
 #define ENERGY_REFILL	i2f(3)		// a second
 
@@ -713,6 +711,49 @@ static void boss_arena(void)
 		Num_boss_teleport_segs = n;
 }
 
+// In a tunnel level (tunnel.c) the track is the tunnel's middle, straight
+// through to the exit door; the ship holds in front of the reactor / boss.
+static void rails_build_tunnel(void)
+{
+	static vms_vector tp[MAX_SEGMENTS + 2];
+	static short ts[MAX_SEGMENTS + 2];
+	int i, n = tunnel_path(tp, ts, MAX_SEGMENTS + 2), full;
+	for (i = 0; i < n && i < MAX_POLY; i++)
+		Poly[i] = v3_of(&tp[i]);
+	if (n < 2 || !add_samples(Poly, n, ts[0], 1)) {
+		platform_log("rails: tunnel track failed (%d points)", n);
+		Track_n = 0;
+		return;
+	}
+	Legs = 1;
+	Turns = 0;
+	full = Track_n;
+	if (Target_obj >= 0) {
+		int best = Track_n - 1;
+		fix bd = F1_0 * 30000;
+		for (i = 0; i < Track_n; i++) {
+			fix d = vm_vec_dist_quick(&Track[i].pos, &Objects[Target_obj].pos);
+			if (d < bd) {
+				bd = d;
+				best = i;
+			}
+		}
+		Track_n = best + 1;
+		hold_point();
+		if (Target_type == 2)
+			boss_arena();
+		Hold_index = Track_n - 1;
+		Track_n = full;
+	}
+	build_frames();
+	find_portals();
+	map_segments();
+	dump_track();
+	platform_log("rails: level %d (tunnel): %d samples, %.0f units, hold %d, target %s, exit %s",
+		Current_level_num, Track_n, f2fl(Track[Track_n - 1].dist), Hold_index,
+		Target_type == 1 ? "reactor" : Target_type == 2 ? "boss" : "none", Exit_seg >= 0 ? "yes" : "no");
+}
+
 static void rails_build(void)
 {
 	int i, n, start, target_seg = -1;
@@ -773,6 +814,11 @@ static void rails_build(void)
 	} else if (Exit_seg >= 0)
 		way[n_way++] = Exit_seg;
 	remove_keys();
+
+	if (tunnel_active()) {
+		rails_build_tunnel();
+		return;
+	}
 
 	// Hostages: each visited where it adds the least flying (before the target).
 	for (i = 0; i <= Highest_object_index && n_way < MAX_WAY; i++) {
@@ -1114,20 +1160,34 @@ static void doors_and_walls(void)
 
 // The track sample nearest a point, near where the ship is on the track
 // (the track can pass the same place twice).
-static int nearest_sample(vms_vector *p)
+// Robots level with the ship or behind it hold their fire (the player can't
+// dodge what they can't see coming); once fully behind it and out of the
+// camera's sight they are gone, with no explosion and no score.
+static int seen_by_camera(object *o, vms_vector *fwd)
 {
-	int i, best = Rail_idx, a = Rail_idx - 400, b = Rail_idx + 600;
-	fix bd = 0x7fffffff;
-	if (a < 0) a = 0;
-	if (b > Track_n) b = Track_n;
-	for (i = a; i < b; i += 2) {
-		fix d = vm_vec_dist_quick(p, &Track[i].pos);
-		if (d < bd) {
-			bd = d;
-			best = i;
-		}
-	}
-	return best;
+	vms_vector e, perp;
+	fix ce;
+	fvi_query fq;
+	fvi_info hit;
+	int eseg;
+	vm_vec_sub(&e, &o->pos, &Cam_eye);
+	ce = vm_vec_dot(&e, fwd);
+	if (ce < o->size)
+		return 0;
+	vm_vec_scale_add(&perp, &e, fwd, -ce);
+	if (vm_vec_mag_quick(&perp) - o->size > fixmul(ce, F1_0 * 11 / 10))
+		return 0;		// outside the view (about 48 degrees off the middle)
+	eseg = find_point_seg(&Cam_eye, ConsoleObject->segnum);
+	if (eseg < 0)
+		return 1;
+	fq.p0 = &Cam_eye;
+	fq.startseg = eseg;
+	fq.p1 = &o->pos;
+	fq.rad = 0;
+	fq.thisobjnum = -1;
+	fq.ignore_obj_list = NULL;
+	fq.flags = FQ_TRANSWALL;
+	return find_vector_intersection(&fq, &hit) == HIT_NONE;
 }
 
 static void robots_behind(object *ship, vms_vector *fwd)
@@ -1136,27 +1196,28 @@ static void robots_behind(object *ship, vms_vector *fwd)
 	for (i = 0; i <= Highest_object_index; i++) {
 		object *o = &Objects[i];
 		vms_vector d;
-		int ti;
+		fix ahead, dist;
 		if (o->type != OBJ_ROBOT || i == Target_obj || Robot_info[o->id].boss_flag) {
 			Behind[i] = 0;
 			continue;
 		}
+		// a robot already blowing up finishes doing so (its explosion
+		// still needs it)
+		if (o->control_type == CT_EXPLOSION || (o->flags & (OF_EXPLODING | OF_SHOULD_BE_DEAD)))
+			continue;
 		if (Behind_sig[i] != o->signature) {
 			Behind_sig[i] = o->signature;
 			Behind[i] = 0;
 		}
 		vm_vec_sub(&d, &o->pos, &ship->pos);
-		ti = vm_vec_dot(&d, fwd) < -o->size ? nearest_sample(&o->pos) : Rail_idx;
-		if (ti < Rail_idx - 6) {
-			if (!Behind[i]) {
-				Behind[i] = 1;
-				Behind_since[i] = GameTime;
-			} else if (GameTime - Behind_since[i] > BEHIND_GONE && vm_vec_mag_quick(&d) > i2f(40)) {
-				o->flags |= OF_SHOULD_BE_DEAD;	// gone, no explosion, no score
-			}
+		ahead = vm_vec_dot(&d, fwd);
+		dist = vm_vec_mag_quick(&d);
+		// may fire only from well ahead, inside a cone in front of the ship
+		Behind[i] = !(ahead > i2f(20) && ahead > dist / 2);
+		if (Behind[i])
 			Ai_local_info[i].next_fire = F1_0;
-		} else
-			Behind[i] = 0;
+		if (ahead < -(o->size + ship->size) && !seen_by_camera(o, fwd))
+			o->flags |= OF_SHOULD_BE_DEAD;
 	}
 }
 

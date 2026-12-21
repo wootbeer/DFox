@@ -59,6 +59,7 @@ set(SOURCES
 		powerup.c
 		render.c
 		rails.c
+		tunnel.c
 		gxframe.c
 		dfoxlaunch.c
 		robot.c

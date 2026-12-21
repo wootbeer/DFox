@@ -975,6 +975,7 @@ void LoadLevel(int level_num)
 	if (!load_level(level_name))
 		Current_level_num=level_num;
 	gx_frame_reset();	// a new level's objects: nothing to move them on from (gxframe.c)
+	tunnel_level_loaded();	// DFox: the level as one straight tunnel (tunnel.c)
 	rails_level_loaded();	// DFox: a new track for it (rails.c)
 
 	#ifdef NETWORK

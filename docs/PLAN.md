@@ -12,14 +12,27 @@ As in D2D (Descent as a top-down game), the levels are not redrawn:
 Descent's own mine, collision, robots and triggers stay. What changes is how
 the ship moves, the camera, and a few level rules.
 
-- **Track:** built when a level starts (`engine/main/rails.c`), from the
-  level itself, so add-on missions get one too. A route through the segment
-  graph, doors counted as open and keys ignored: player start, then each
-  key's room (blue, red, gold), with every hostage slotted in where it adds
-  the least flying, then the reactor (or the boss), then the exit. The route
-  goes through the middle of each opening between segments, is rounded off
-  as far as it stays inside the mine, and is sampled every 2 units with a
-  frame (forward / up / right) and the free room around it.
+- **Tunnel:** when a level loads (`engine/main/tunnel.c`) it is rebuilt as
+  one long tunnel, using the original mine as the blueprint. The route goes
+  through the segment graph (doors counted as open, keys ignored): player
+  start, then each key's room (blue, red, gold), with every hostage slotted
+  in where it adds the least flying, then the reactor (or the boss), then
+  the exit. Each segment is kept the first time the route reaches it, so the
+  trips back out of dead ends and the doubling back after the reactor drop
+  out. Each kept segment becomes one slice of the tunnel, as long as the
+  route through it. Rays from it to the room's walls give the slice its
+  width and height (rooms wide, corridors narrow) and the texture and light
+  of each wall. The tunnel runs straight and bends only where the original
+  turns hard: 22.5 degrees at a time over a long arc, never more than 22.5
+  off its first heading, so no bend sums past 45 (climbs and drops: 12).
+  Robots, pickups, hostages, energy centres and matcens go into the slice
+  of the segment they were in, or the nearest one on the route, at the same
+  place across it as far as it fits. The reactor stands on the floor of a
+  slice tall enough to fly over it. Matcen triggers sit where the route
+  crossed them; the exit door and the exit tunnel behind it come last.
+  `-notunnel` keeps the original mine, with a track laid through it.
+- **Track:** the tunnel's middle, sampled every 2 units with a frame
+  (forward / up / right) and the free room around it.
 - **Movement:** forward speed is automatic (E / Q, RB / LB: faster /
   slower; never backwards). The player slides the ship up, down, left and
   right inside the tunnel's cross-section.
@@ -35,18 +48,18 @@ the ship moves, the camera, and a few level rules.
   Doors need no key and open by themselves as the ship comes; the reactor's
   own locks stay until it is destroyed. Force fields on the track are gone;
   breakable walls on it break as the ship reaches them, if not shot first.
-- **Robots:** in their own places with their own AI. Behind the ship they
-  stop shooting, and once well behind (1.5 s, 40 units) they vanish without
-  a score.
+- **Robots:** in their own rooms with their own AI. They only shoot from
+  well ahead of the ship (at least 20 units, within 60 degrees of straight
+  ahead): level with it or behind it they hold their fire. Once fully behind
+  the ship and out of the camera's sight they vanish without a score.
 - **Pickups:** powerups and hostages near the track ahead drift into the
   ship, since it can't turn to get them.
-- **Set pieces:** the ship stops in front of the reactor or boss, at the
-  last point of the track with a clear line of fire to it, until it is
-  destroyed (a boss only teleports to places in view of that point) ("Destroy the reactor!"), turns round, and races to the exit
-  at whatever speed the countdown needs. Matcens (ambush waves), lights and
-  the exit fire through the level's own triggers as the ship flies through
-  them. A dead end on the route (a key room) is flown in and back out after
-  turning round in it.
+- **Set pieces:** the ship stops in front of the reactor or boss ("Destroy
+  the reactor!"), at the last point of the track with a clear line of fire
+  to it, until it is destroyed (a boss only teleports to places in view of
+  that point); then it flies on to the exit at whatever speed the countdown
+  needs. Matcens (ambush waves) fire through the level's own triggers as the
+  ship flies through them.
 - **Death:** the ship comes back on the track 120 units behind where it
   blew up.
 

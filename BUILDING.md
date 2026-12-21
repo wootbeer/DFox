@@ -100,6 +100,7 @@ anywhere else.
 | `-skill <0-4>` | with `-level`: difficulty (default: the pilot's) |
 | `-nobriefing` | skip the briefing screens |
 | `-firstperson` | original first-person Descent instead of the rails |
+| `-notunnel` | rails through the original mine instead of the straight tunnel |
 | `-nomouseflight` | first person only: mouse doesn't steer the ship |
 
 Plus Descent's own switches (`-nosound`, `-nomusic`, ...).

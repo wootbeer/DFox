@@ -48,9 +48,27 @@ volatile int platform_quit_requested = 0;
  * engine just print and exit). */
 static int exit_explained = 0;
 
+#if defined(__linux__) && !defined(__ANDROID__)
+#include <execinfo.h>
+extern char __executable_start;	/* where the binary is loaded (GNU ld) */
+/* testing: DFOX_BACKTRACE=1 logs where a fatal error came from, as offsets
+   into the binary (addr2line -f -e dfox <offset>) */
+static void log_backtrace(void)
+{
+	void *pc[40];
+	int n = backtrace(pc, 40), i;
+	for (i = 0; i < n; i++)
+		platform_log("  at 0x%lx", (unsigned long)((char *)pc[i] - &__executable_start));
+}
+#else
+static void log_backtrace(void) {}
+#endif
+
 void platform_fatal(const char *msg)
 {
 	platform_log("FATAL: %s", msg);
+	if (getenv("DFOX_BACKTRACE"))
+		log_backtrace();
 	exit_explained = 1;
 	platform_music_kill();
 	if (platform_window)

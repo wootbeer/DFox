@@ -3,11 +3,14 @@
 Descent on Rails: the Descent 1 levels as a third-person, Star Fox-style
 on-rails shooter (PC; Android build included).
 
-The ship flies through each original mine on a track laid through it when
-the level starts: past the key rooms, to the reactor, then out to the exit.
-You slide the ship around the tunnel to dodge and aim a free crosshair to
-shoot. Keys and locked doors are gone, robots and pickups are where they
-always were, and robots you have flown past give up.
+Each level is rebuilt when it starts as one long, mostly straight tunnel:
+the rooms on the way from the start past the key rooms to the reactor and
+out to the exit, one after another, each with its own size, textures and
+lighting, and the robots, hostages and pickups that were in it. The ship
+flies it by itself; you slide it around the tunnel to dodge and aim a free
+crosshair to shoot. It stops in front of the reactor until it is destroyed,
+then races on to the exit. Keys and doors are gone, and robots you have
+flown past hold their fire and vanish.
 
 - [`docs/PLAN.md`](docs/PLAN.md): how the track and the rails work, and milestones
 - [`BUILDING.md`](BUILDING.md): build and run on Windows / Linux / Android, controls
