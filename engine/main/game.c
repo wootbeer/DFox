@@ -2241,18 +2241,17 @@ void do_invulnerable_stuff(void)
 //	Diminish palette effects towards normal.
 void diminish_palette_towards_normal(void)
 {
-	int	dec_amount = 0;
+	static fix acc;
+	int	dec_amount;
 
-	//	Diminish at DIMINISH_RATE units/second.
-	//	For frame rates > DIMINISH_RATE Hz, use randomness to achieve this.
-	if (FrameTime < F1_0/DIMINISH_RATE) {
-		if (drand() < FrameTime*DIMINISH_RATE/2)	//	Note: rand() is in 0..32767, and 8 Hz means decrement every frame
-			dec_amount = 1;
-	} else {
-		dec_amount = f2i(FrameTime*DIMINISH_RATE);		// one second = DIMINISH_RATE counts
-		if (dec_amount == 0)
-			dec_amount++;						// make sure we decrement by something
-	}
+	//	Diminish at DIMINISH_RATE units/second. The original rolled a die
+	//	above 16 fps, which faded at half that speed: at 60 fps a flash hung
+	//	about for seconds. Keep the fraction over instead.
+	acc += FrameTime * DIMINISH_RATE;
+	dec_amount = f2i(acc);
+	acc -= i2f(dec_amount);
+	if (!(PaletteRedAdd || PaletteGreenAdd || PaletteBlueAdd))
+		acc = 0;
 
 	if (PaletteRedAdd > 0 ) { PaletteRedAdd -= dec_amount; if (PaletteRedAdd < 0 ) PaletteRedAdd = 0; }
 	if (PaletteRedAdd < 0 ) { PaletteRedAdd += dec_amount; if (PaletteRedAdd > 0 ) PaletteRedAdd = 0; }
@@ -4011,7 +4010,8 @@ static void game_loop_render(void)
 	}
 	game_render_frame();
 #ifdef OGLES
-	diminish_palette_towards_normal();
+	// the flash fades in the game's steps (game_loop_step), not once a frame
+	gr_palette_step_up(PaletteRedAdd, PaletteGreenAdd, PaletteBlueAdd);
 	showRenderBuffer();
 #endif
 }
@@ -4054,9 +4054,7 @@ static void game_loop_step(int RenderFlag, int ReadControlsFlag)
 #endif
 
 	update_player_stats();
-#ifndef OGLES
 	diminish_palette_towards_normal();		//	Should leave palette effect up for as long as possible by putting right before render.
-#endif
 	//--killed--do_afterburner_stuff();
 	do_cloak_stuff();
 	do_invulnerable_stuff();

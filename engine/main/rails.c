@@ -1468,7 +1468,7 @@ int rails_camera(vms_vector *eye, vms_matrix *m, int *seg)
 	object *p = ConsoleObject;
 	vms_vector want, look, dir, tpos;
 	vms_matrix tm;
-	int tseg;
+	int tseg, pseg;
 	fvi_query fq;
 	fvi_info hit;
 
@@ -1482,8 +1482,14 @@ int rails_camera(vms_vector *eye, vms_matrix *m, int *seg)
 	vm_vec_scale_add2(&want, &tm.uvec, CAM_UP + fixmul(CAM_UP * 2, Hold_blend));
 	vm_vec_scale_add2(&want, &tm.rvec, -fixmul(Off_x, F1_0 * 35 / 100));
 	vm_vec_scale_add2(&want, &tm.uvec, -fixmul(Off_y, F1_0 * 35 / 100));
+	// the ship is drawn between game steps (gxframe.c), so it can already be
+	// in the next segment: start from the one it is in, or the ray sees a
+	// wall right behind it and the camera jumps onto the ship for a frame
+	pseg = find_point_seg(&p->pos, p->segnum);
+	if (pseg < 0)
+		pseg = p->segnum;
 	fq.p0 = &p->pos;
-	fq.startseg = p->segnum;
+	fq.startseg = pseg;
 	fq.p1 = &want;
 	fq.rad = p->size / 4;
 	fq.thisobjnum = p - Objects;
@@ -1491,7 +1497,7 @@ int rails_camera(vms_vector *eye, vms_matrix *m, int *seg)
 	fq.flags = 0;
 	find_vector_intersection(&fq, &hit);
 	*eye = hit.hit_pnt;
-	*seg = hit.hit_seg >= 0 ? hit.hit_seg : p->segnum;
+	*seg = hit.hit_seg >= 0 ? hit.hit_seg : pseg;
 	look = p->pos;
 	vm_vec_scale_add2(&look, &tm.fvec, i2f(60));
 	vm_vec_scale_add2(&look, &tm.rvec, -fixmul(Off_x, F1_0 / 2));

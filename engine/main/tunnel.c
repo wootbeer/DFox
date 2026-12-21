@@ -98,6 +98,12 @@ typedef struct {
 	float len, hw, hh;	// length, half width, half height
 	short tex[4], tex2[4];	// walls: 0 right, 1 left, 2 top, 3 bottom
 	fix light[4];
+	// walls with an overlay (screens, signs): the side it came from, its
+	// corners in the old frame (along, across) and their texture coordinates
+	char fit[4];
+	int src[4];		// that side, as segment * 6 + side
+	float fa[4][4], fb[4][4];
+	fix fu[4][4], fv[4][4];
 	fix static_light;
 	ubyte special;
 	byte matcen;		// original matcen number (robot makers)
@@ -253,7 +259,7 @@ static void append_route(int to)
 // ---------------------------------------------------------------------------
 // Measuring a slice in the original mine
 
-static float ray(v3 from, int seg, v3 dir, short *tex, short *tex2, fix *light)
+static float ray(v3 from, int seg, v3 dir, short *tex, short *tex2, fix *light, int *src_seg, int *src_side)
 {
 	fvi_query fq;
 	fvi_info hit;
@@ -274,6 +280,8 @@ static float ray(v3 from, int seg, v3 dir, short *tex, short *tex2, fix *light)
 		for (k = 0; k < 4; k++)
 			l += sd->uvls[k].l / 4;
 		*light = l;
+		*src_seg = hit.hit_seg;
+		*src_side = hit.hit_side;
 		return f2fl(vm_vec_dist(&hit.hit_pnt, &p0));
 	}
 	return RAY_MAX;
@@ -281,7 +289,7 @@ static float ray(v3 from, int seg, v3 dir, short *tex, short *tex2, fix *light)
 
 // The side of segment s whose outward direction is closest to dir: its
 // texture, for walls no ray found.
-static void nearest_side_tex(int s, v3 dir, short *tex, short *tex2, fix *light)
+static void nearest_side_tex(int s, v3 dir, short *tex, short *tex2, fix *light, int *src_side)
 {
 	int side, best = 0, k;
 	float bd = -2;
@@ -298,6 +306,25 @@ static void nearest_side_tex(int s, v3 dir, short *tex, short *tex2, fix *light)
 	*light = 0;
 	for (k = 0; k < 4; k++)
 		*light += Segments[s].sides[best].uvls[k].l / 4;
+	*src_side = best;
+}
+
+// An overlay is drawn to fit its side: remember that side's corners and
+// texture coordinates, to lay it on the new wall the same way round.
+static void keep_fit(slice *sl, int k, int seg, int sidenum)
+{
+	side *sd = &Segments[seg].sides[sidenum];
+	v3 c = side_center(seg, sidenum), across = k < 2 ? sl->ou : sl->orr;
+	int j;
+	sl->fit[k] = 1;
+	sl->src[k] = seg * 6 + sidenum;
+	for (j = 0; j < 4; j++) {
+		v3 p = v3_of(&Vertices[Segments[seg].verts[Side_to_verts[sidenum][j]]]);
+		sl->fa[k][j] = dot(sub(p, c), sl->of);
+		sl->fb[k][j] = dot(sub(p, c), across);
+		sl->fu[k][j] = sd->uvls[j].u;
+		sl->fv[k][j] = sd->uvls[j].v;
+	}
 }
 
 static void measure(slice *sl, int pidx)
@@ -332,9 +359,15 @@ static void measure(slice *sl, int pidx)
 	dirs[2] = sl->ou;
 	dirs[3] = mul(sl->ou, -1);
 	for (k = 0; k < 4; k++) {
-		d[k] = ray(sl->oc, s, dirs[k], &sl->tex[k], &sl->tex2[k], &sl->light[k]);
-		if (d[k] >= RAY_MAX)
-			nearest_side_tex(s, dirs[k], &sl->tex[k], &sl->tex2[k], &sl->light[k]);
+		int hs = s, hside = 0;
+		d[k] = ray(sl->oc, s, dirs[k], &sl->tex[k], &sl->tex2[k], &sl->light[k], &hs, &hside);
+		if (d[k] >= RAY_MAX) {
+			hs = s;
+			nearest_side_tex(s, dirs[k], &sl->tex[k], &sl->tex2[k], &sl->light[k], &hside);
+		}
+		sl->fit[k] = 0;
+		if (sl->tex2[k])
+			keep_fit(sl, k, hs, hside);
 	}
 	sl->hw = clampf((d[0] + d[1]) * 0.5f, MIN_HW, MAX_HW);
 	sl->hh = clampf((d[2] + d[3]) * 0.5f, MIN_HH, MAX_HH);
@@ -545,6 +578,46 @@ static void set_uv(side *sd, int sidenum, int slice_i, float *ring_d)
 	}
 }
 
+
+// A wall with an overlay takes the texture coordinates its old side had,
+// corner for corner (matched by where each corner lies: front or back,
+// top or bottom / left or right), so the screen or sign shows whole.
+static void fit_uv(side *sd, int sidenum, slice *sl, int wi)
+{
+	int k;
+	float na[4], nb[4];
+	for (k = 0; k < 4; k++) {
+		int v = Side_to_verts[sidenum][k], c = v & 3;
+		float x = ((c == 0 || c == 1) ? 1.0f : -1.0f) * (float)Mirror;	// right +
+		float y = (c == 0 || c == 3) ? 1.0f : -1.0f;			// top +
+		na[k] = v < 4 ? -1.0f : 1.0f;
+		nb[k] = wi < 2 ? y : x;
+	}
+	// the corners keep their order round the side (any rotation, either way
+	// round), so the picture is never twisted: take the best such match
+	{
+		int r, dir, bestr = 0, bestd = 1;
+		float bsc = -1e30f;
+		for (dir = -1; dir <= 1; dir += 2)
+			for (r = 0; r < 4; r++) {
+				float sc = 0;
+				for (k = 0; k < 4; k++) {
+					int j = (r + dir * k + 8) & 3;
+					sc += na[k] * sl->fa[wi][j] + nb[k] * sl->fb[wi][j];
+				}
+				if (sc > bsc) {
+					bsc = sc;
+					bestr = r;
+					bestd = dir;
+				}
+			}
+		for (k = 0; k < 4; k++) {
+			int j = (bestr + bestd * k + 8) & 3;
+			sd->uvls[k].u = sl->fu[wi][j];
+			sd->uvls[k].v = sl->fv[wi][j];
+		}
+	}
+}
 
 static int find_exit(int *eseg, int *eside, int *ewall)
 {
@@ -910,6 +983,13 @@ int tunnel_build(void)
 			for (k = 0; k < 4; k++)
 				sd->uvls[k].l = S[i].light[wi];
 			set_uv(sd, sn, i, Ring_d);
+			if (S[i].fit[wi] && sn != WFRONT && sn != WBACK) {
+				// shown once: not again where the slice before had the same side
+				if (i > 0 && S[i - 1].fit[wi] && S[i - 1].src[wi] == S[i].src[wi])
+					sd->tmap_num2 = 0;
+				else
+					fit_uv(sd, sn, &S[i], wi);
+			}
 		}
 		if (i > 0)
 			sp->children[WFRONT] = i - 1;
