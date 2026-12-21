@@ -626,55 +626,91 @@ static void add_piece(short *p, int n, int last_side, int at_target)
 	add_leg(Poly, m, p[0]);
 }
 
-static int sees(vms_vector *from, int seg, vms_vector *to)
+static int sees(vms_vector *from, int seg, vms_vector *to, fix rad)
 {
 	fvi_query fq;
 	fvi_info hit;
 	fq.p0 = from;
 	fq.startseg = seg;
 	fq.p1 = to;
-	fq.rad = 0;
+	fq.rad = rad;
 	fq.thisobjnum = -1;
 	fq.ignore_obj_list = NULL;
 	fq.flags = 0;
 	return find_vector_intersection(&fq, &hit) == HIT_NONE;
 }
 
-// Where leg 1 stops: the last sample that can see the target from a good
-// distance, so the fight is not at a wall. Round a corner, closer in is
-// allowed; failing both, the distance alone decides.
-static void hold_point(void)
+// The last sample of leg 1 that sees the target with room rad around the
+// line of sight, ideally from a good distance.
+static int hold_search(fix rad)
 {
 	vms_vector *tp = &Objects[Target_obj].pos;
 	fix size = Objects[Target_obj].size;
 	fix keep = fixmul(size, fl2f(2.5f)) + i2f(18);
 	fix min_d = fixmul(size, fl2f(1.5f)) + i2f(10);
-	int i, near_i = -1, close_i = -1, first = -1;
+	int i, close_i = -1, first = -1;
 	for (i = Track_n - 1; i > 0; i--) {
 		fix d = vm_vec_dist(&Track[i].pos, tp);
 		if (d < min_d)
 			continue;
 		if (first < 0)
 			first = i;
-		if (d >= keep && near_i < 0)
-			near_i = i;
-		if (sees(&Track[i].pos, Track[i].seg, tp)) {
-			if (d >= keep) {
-				Track_n = i + 1;
-				return;
-			}
+		// both: a wide ray can slip past a wall that a thin one hits
+		if (sees(&Track[i].pos, Track[i].seg, tp, 0) && (!rad || sees(&Track[i].pos, Track[i].seg, tp, rad))) {
+			if (d >= keep)
+				return i;
 			if (close_i < 0)
 				close_i = i;
 		}
-		if (Track[first].dist - Track[i].dist > keep + i2f(120))
+		if ((first - i) * 2 > f2i(keep) + 120)	// samples are 2 units apart
 			break;
 	}
-	if (close_i > 0)
-		Track_n = close_i + 1;
-	else if (near_i > 0) {
+	return close_i;
+}
+
+// Where leg 1 stops: the last sample that can see the target from a good
+// distance (closer in round a corner), with room for the ship's shots to
+// get past ledges; then a thin line of sight; then the distance alone.
+static void hold_point(void)
+{
+	vms_vector *tp = &Objects[Target_obj].pos;
+	fix keep = fixmul(Objects[Target_obj].size, fl2f(2.5f)) + i2f(18);
+	int i = hold_search(ConsoleObject->size);
+	if (i <= 0)
+		i = hold_search(0);
+	if (i <= 0) {
 		platform_log("rails: no clear view of the target");
-		Track_n = near_i + 1;
+		for (i = Track_n - 1; i > 1 && vm_vec_dist(&Track[i].pos, tp) < keep; i--)
+			;
 	}
+	Track_n = i + 1;
+}
+
+// The boss teleports about its part of the level; on rails it may only
+// land where the ship, holding in front of it, can see and shoot it.
+static void boss_arena(void)
+{
+	extern int Num_boss_teleport_segs;
+	extern short Boss_teleport_segs[];
+	rail_pt *h = &Track[Track_n - 1];
+	vms_vector fwd, c;
+	int i, n = 0;
+	vm_vec_sub(&fwd, &h->pos, &Track[Track_n > 6 ? Track_n - 6 : 0].pos);
+	vm_vec_normalize_quick(&fwd);
+	for (i = 0; i < Num_boss_teleport_segs; i++) {
+		int s = Boss_teleport_segs[i];
+		vms_vector d;
+		compute_segment_center(&c, &Segments[s]);
+		vm_vec_sub(&d, &c, &h->pos);
+		if (vm_vec_mag(&d) > i2f(260) || vm_vec_mag(&d) < i2f(30) || vm_vec_dot(&d, &fwd) <= 0)
+			continue;
+		if (!sees(&h->pos, h->seg, &c, 0) || !sees(&h->pos, h->seg, &c, ConsoleObject->size))
+			continue;
+		Boss_teleport_segs[n++] = s;
+	}
+	platform_log("rails: boss may teleport to %d of %d segments", n, Num_boss_teleport_segs);
+	if (n > 0)
+		Num_boss_teleport_segs = n;
 }
 
 static void rails_build(void)
@@ -773,6 +809,8 @@ static void rails_build(void)
 		if (way[i] == Path[n - 1])
 			continue;
 		m = route(Path[n - 1], way[i], tmp, MAX_SEGMENTS);
+		if (m == 0)
+			platform_log("rails: no route from segment %d to %d (waypoint %d of %d)", Path[n - 1], way[i], i, n_way - 1);
 		for (k = 1; k < m && n < MAX_SEGMENTS * 4; k++) {
 			Path[n++] = tmp[k];
 			Used[tmp[k]] = 1;
@@ -803,6 +841,8 @@ static void rails_build(void)
 	}
 	if (Target_obj >= 0)
 		hold_point();
+	if (Target_type == 2)
+		boss_arena();
 	hold_pos = v3_of(&Track[Track_n - 1].pos);
 	hold_seg = Track[Track_n - 1].seg;
 	if (Target_obj >= 0)
@@ -1007,6 +1047,15 @@ void rails_filter_controls(void)
 			slide = getenv("DFOX_SLIDE") ? 1 : 0;
 		}
 		if (autofire) {
+			// fusion fires on release and its charge flash hides the view: the
+			// bot takes the best other gun instead
+			if (Primary_weapon == FUSION_INDEX) {
+				int k;
+				for (k = FUSION_INDEX - 1; k > 0; k--)
+					if (player_has_weapon(k, 0) & HAS_WEAPON_FLAG)
+						break;
+				select_weapon(k, 0, 0, 0);
+			}
 			Controls.fire_primary_state = 1;
 			if (getenv("DFOX_GOD"))
 				Players[Player_num].shields = i2f(200);
@@ -1327,9 +1376,10 @@ int rails_flying_controls(object *obj)
 			log_on = getenv("DFOX_RAILS_LOG") ? 1 : 0;
 		if (log_on && (GameTime - last > F1_0 * 2 || GameTime < last)) {
 			last = GameTime;
-			platform_log("rails: t=%.1f s=%.0f/%.0f idx=%d seg=%d off=%.0f,%.0f speed=%.0f hold=%d target=%d shields=%.0f",
+			platform_log("rails: t=%.1f s=%.0f/%.0f idx=%d seg=%d off=%.0f,%.0f speed=%.0f hold=%d target=%d shields=%.0f energy=%.0f weapon=%d tshields=%.0f",
 				f2fl(GameTime), f2fl(Rail_s), f2fl(Track[Track_n - 1].dist), Rail_idx, obj->segnum,
-				f2fl(Off_x), f2fl(Off_y), f2fl(Speed), Hold_index, target_alive(), f2fl(Players[Player_num].shields));
+				f2fl(Off_x), f2fl(Off_y), f2fl(Speed), Hold_index, target_alive(), f2fl(Players[Player_num].shields),
+				f2fl(Players[Player_num].energy), Primary_weapon, target_alive() ? f2fl(Objects[Target_obj].shields) : 0.0f);
 		}
 	}
 
@@ -1473,7 +1523,7 @@ void rails_after_render(void)
 			bot = getenv("DFOX_AUTOFIRE") ? 1 : 0;
 		if (bot) {
 			fix bd = i2f(350);
-			int bx = Ahead_sx, by = Ahead_sy, bt = -1;
+			int bx = Ahead_sx, by = Ahead_sy;
 			for (i = 0; i <= Highest_object_index; i++) {
 				object *o = &Objects[i];
 				int ox, oy;
@@ -1497,19 +1547,11 @@ void rails_after_render(void)
 				if (find_vector_intersection(&fq, &hit) != HIT_NONE)
 					continue;
 				bd = d;
-				bt = i;
 				bx = ox + cx;
 				by = oy + cy;
 			}
 			Ret_x = bx;
 			Ret_y = by;
-			{
-				static int last_t = -2;
-				if (bt != last_t) {
-					platform_log("rails bot: target %d type %d dist %.0f (reactor %d)", bt, bt >= 0 ? Objects[bt].type : -1, f2fl(bd), Target_obj);
-					last_t = bt;
-				}
-			}
 		}
 	}
 	if (Ret_x < cx) Ret_x = cx;

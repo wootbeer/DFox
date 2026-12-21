@@ -41,7 +41,8 @@ the ship moves, the camera, and a few level rules.
 - **Pickups:** powerups and hostages near the track ahead drift into the
   ship, since it can't turn to get them.
 - **Set pieces:** the ship stops in front of the reactor or boss, at the
-  last point of the track with a clear view of it, until it is destroyed ("Destroy the reactor!"), turns round, and races to the exit
+  last point of the track with a clear line of fire to it, until it is
+  destroyed (a boss only teleports to places in view of that point) ("Destroy the reactor!"), turns round, and races to the exit
   at whatever speed the countdown needs. Matcens (ambush waves), lights and
   the exit fire through the level's own triggers as the ship flies through
   them. A dead end on the route (a key room) is flown in and back out after
