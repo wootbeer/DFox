@@ -49,6 +49,20 @@ int platform_take_weapon_cycle(int secondary);	// queued gamepad weapon steps: +
 int platform_gamepad_stick(int stick, float *x, float *y);
 int platform_gamepad_in_use(void);		// gamepad used more recently than the mouse
 
+// The track, for setpiece.c
+fix rails_s(void);			// where the ship is along it
+fix rails_speed(void);
+fix rails_length(void);
+int rails_target(void);			// the reactor / boss object, -1 none
+void rails_frame(fix s, vms_vector *pos, vms_matrix *m, int *seg, fix *ext);
+int rails_locate(vms_vector *p, int seg, fix *s, fix *x, fix *y);
+
+// setpiece.c: the level's robots, given ways in (tunnel levels)
+void setpiece_init(void);		// the track is laid, the ship on it
+void setpiece_frame(void);		// each game step (rails_flying_controls)
+void setpiece_move(object *obj);	// object.c, after the robot's AI
+int setpiece_scripted(int objnum);	// 1 = flying its way in: not gone when behind
+
 // tunnel.c: the level rebuilt as one straight tunnel (rails mode)
 void tunnel_level_loaded(void);
 int tunnel_active(void);

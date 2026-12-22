@@ -2008,6 +2008,9 @@ void object_move_one( object * obj )
 			if (print_object_info>1) mprintf( (0, "AI: Moving robot object #%d\n",obj-Objects ));
 			#endif
 			do_ai_frame(obj);
+#ifdef DFOX_SDL3
+			setpiece_move(obj);
+#endif
 			break;
 
 		case CT_WEAPON:		Laser_do_weapon_sequence(obj); break;

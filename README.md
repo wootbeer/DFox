@@ -12,6 +12,13 @@ crosshair to shoot. It stops in front of the reactor until it is destroyed,
 then races on to the exit. Keys and doors are gone, and robots you have
 flown past hold their fire and vanish.
 
+The level's own robots come at you Star Fox style: some fly up from behind
+the ship and pull into a V ahead of it, some rush in from far down the
+tunnel, some appear at the far wall or the ceiling and swoop to their
+places, and a few wait where they were. Where a room had a pillar or a
+ledge right by the way through, it stands out of the tunnel wall as an
+obstacle.
+
 - [`docs/PLAN.md`](docs/PLAN.md): how the track and the rails work, and milestones
 - [`BUILDING.md`](BUILDING.md): build and run on Windows / Linux / Android, controls
 - [`engine/`](engine): the original Descent 1 source, via the Descent-Android

@@ -101,6 +101,7 @@ anywhere else.
 | `-nobriefing` | skip the briefing screens |
 | `-firstperson` | original first-person Descent instead of the rails |
 | `-notunnel` | rails through the original mine instead of the straight tunnel |
+| `-nosetpieces` | robots stay where the level put them (no flying in) |
 | `-nomouseflight` | first person only: mouse doesn't steer the ship |
 
 Plus Descent's own switches (`-nosound`, `-nomusic`, ...).

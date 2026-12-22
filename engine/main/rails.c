@@ -139,7 +139,7 @@ static int N_guide;
 static int Behind_sig[MAX_OBJECTS];
 static char Behind[MAX_OBJECTS];
 
-#define BASE_SPEED	i2f(42)
+#define BASE_SPEED	i2f(39)
 #define LAT_SPEED	i2f(62)
 #define BOMB_LEAD	i2f(45)	// a bomb's speed over the ship's
 #define SHIP_MARGIN	i2f(1)
@@ -493,6 +493,23 @@ static void build_frames(void)
 				for (j = i - 5; j <= i + 5; j++)
 					if (j >= 0 && j < Track_n && Track[j].ext[k] < m)
 						m = Track[j].ext[k];
+				e[i][k] = m;
+			}
+		for (i = 0; i < Track_n; i++)
+			for (k = 0; k < 4; k++)
+				Track[i].ext[k] = e[i][k];
+		// and a narrowing ahead (a pillar, a ledge) eases the ship over
+		// to the open side as it comes, not at the last moment
+		for (i = 0; i < Track_n; i++)
+			for (k = 0; k < 4; k++) {
+				int j;
+				fix m = Track[i].ext[k];
+				for (j = i - 40; j <= i + 40; j++)
+					if (j >= 0 && j < Track_n) {
+						fix c = Track[j].ext[k] + (j > i ? j - i : i - j) * (F1_0 * 6 / 10);
+						if (c < m)
+							m = c;
+					}
 				e[i][k] = m;
 			}
 		for (i = 0; i < Track_n; i++)
@@ -1074,6 +1091,64 @@ static void frame_at(fix s, vms_vector *pos, vms_matrix *m, int *seg)
 	vm_vector_2_matrix(m, &f, &u, NULL);
 }
 
+// ---- the track, for setpiece.c ----
+fix rails_s(void) { return Rail_s; }
+fix rails_speed(void) { return Speed; }
+fix rails_length(void) { return Track_n ? Track[Track_n - 1].dist : 0; }
+int rails_target(void) { return Target_obj; }
+
+// The frame at s along the track, the segment there and the free room
+// around it (+r, -r, +u, -u).
+void rails_frame(fix s, vms_vector *pos, vms_matrix *m, int *seg, fix *ext)
+{
+	int i = Rail_idx, k;
+	if (s < 0) s = 0;
+	if (Track_n && s > Track[Track_n - 1].dist) s = Track[Track_n - 1].dist;
+	frame_at(s, pos, m, seg);
+	if (!ext)
+		return;
+	while (i + 1 < Track_n && Track[i + 1].dist <= s) i++;
+	while (i > 0 && Track[i].dist > s) i--;
+	for (k = 0; k < 4; k++)
+		ext[k] = Track_n ? Track[i].ext[k] : 0;
+}
+
+// Where a point is in the track's terms: along it, and across (right, up).
+int rails_locate(vms_vector *p, int seg, fix *s, fix *x, fix *y)
+{
+	int i = seg >= 0 && seg <= Highest_segment_index ? Seg_track[seg] : -1, tseg;
+	vms_vector d, pos;
+	vms_matrix m;
+	if (!Track_n)
+		return 0;
+	if (i < 0) {
+		fix best = 0x7fffffff;
+		int j;
+		for (j = 0; j < Track_n; j++) {
+			fix dd = vm_vec_dist_quick(p, &Track[j].pos);
+			if (dd < best) { best = dd; i = j; }
+		}
+	}
+	for (;;) {
+		if (i + 1 < Track_n) {
+			vm_vec_sub(&d, p, &Track[i + 1].pos);
+			if (vm_vec_dot(&d, &Track[i + 1].f) > 0) { i++; continue; }
+		}
+		if (i > 0) {
+			vm_vec_sub(&d, p, &Track[i].pos);
+			if (vm_vec_dot(&d, &Track[i].f) < 0) { i--; continue; }
+		}
+		break;
+	}
+	vm_vec_sub(&d, p, &Track[i].pos);
+	*s = Track[i].dist + vm_vec_dot(&d, &Track[i].f);
+	frame_at(*s, &pos, &m, &tseg);
+	vm_vec_sub(&d, p, &pos);
+	*x = vm_vec_dot(&d, &m.rvec);
+	*y = vm_vec_dot(&d, &m.uvec);
+	return 1;
+}
+
 void rails_filter_controls(void)
 {
 	int step;
@@ -1218,7 +1293,7 @@ static void robots_behind(object *ship, vms_vector *fwd)
 		Behind[i] = !(ahead > i2f(20) && ahead > dist / 2);
 		if (Behind[i])
 			Ai_local_info[i].next_fire = F1_0;
-		if (ahead < -(o->size + ship->size) && !seen_by_camera(o, fwd))
+		if (ahead < -(o->size + ship->size) && !setpiece_scripted(i) && !seen_by_camera(o, fwd))
 			o->flags |= OF_SHOULD_BE_DEAD;
 	}
 }
@@ -1295,6 +1370,7 @@ int rails_flying_controls(object *obj)
 		Hold_blend = 0;
 		Was_dead = 0;
 		Ret_x = Ret_y = -1;
+		setpiece_init();
 	}
 	if (!Track_n) {
 		restore_physics(obj);
@@ -1431,6 +1507,7 @@ int rails_flying_controls(object *obj)
 	doors_and_walls();
 	robots_behind(obj, &fwd);
 	magnet(obj, &fwd);
+	setpiece_frame();
 
 	{	// testing: DFOX_RAILS_LOG=1 logs where the ship is every 2 seconds
 		static int log_on = -1;

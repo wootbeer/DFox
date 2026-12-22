@@ -30,6 +30,13 @@ the ship moves, the camera, and a few level rules.
   place across it as far as it fits. The reactor stands on the floor of a
   slice tall enough to fly over it. Matcen triggers sit where the route
   crossed them; the exit door and the exit tunnel behind it come last.
+  Obstacles come from the rooms too: where a ray from a slice finds one
+  wall much nearer than the same wall just before and after (a pillar or a
+  ledge beside the original route), that wall stands out into the tunnel
+  along the slice as a block with square ends, in the texture the ray hit:
+  at most about half the tunnel's width, never at a bend, near the start,
+  around the reactor or at the exit (0-8 a level). The ship's room to slide
+  narrows gradually ahead of one, so it is eased round it.
   `-notunnel` keeps the original mine, with a track laid through it.
 - **Track:** the tunnel's middle, sampled every 2 units with a frame
   (forward / up / right) and the free room around it.
@@ -52,6 +59,20 @@ the ship moves, the camera, and a few level rules.
   well ahead of the ship (at least 20 units, within 60 degrees of straight
   ahead): level with it or behind it they hold their fire. Once fully behind
   the ship and out of the camera's sight they vanish without a score.
+- **Ambushes** (`engine/main/setpiece.c`): the level's robots ahead are
+  taken in groups (close together along the track) and each group gets a
+  way in, the same every time a level is played: *overtake* (from behind
+  the camera, past the ship in the corner of the tunnel farthest from it,
+  into a V ahead of it), *rush* (appears far down the tunnel and closes
+  into that V), *sweep* (appears at the far wall by its place and arcs
+  across to it), *drop* (from the ceiling over its place), or *static*
+  (left where it was). A group that isn't static is taken out of the level
+  until the ship comes near, then made again (same robot, shields and what
+  it carries), appearing with the robot makers' materialising flash. A V
+  keeps with the ship for a few seconds, weaving and firing, then the
+  robots' own AI takes over. One V at a time, none in front of the
+  reactor; big robots don't fly in Vs; an overtake with no room to pass
+  becomes a rush. `-nosetpieces` leaves every robot where it was.
 - **Pickups:** powerups and hostages near the track ahead drift into the
   ship, since it can't turn to get them.
 - **Set pieces:** the ship stops in front of the reactor or boss ("Destroy
@@ -88,8 +109,9 @@ Android-only.
 3. ~~Every level: the track builds, reaches the reactor and the exit, and a
    hands-off run (auto-fire) finishes it. Boss levels (7, 27).~~ All 27
    levels and the 3 secret levels, 1–4 minutes each.
-4. Set pieces: doors closing behind the ship, scripted ambushes at matcens,
-   a boost / brake meter, hit flash and screen shake.
+4. Set pieces: ~~robots flying in (overtake, rush, sweep, drop) and
+   obstacles from the rooms~~; doors closing behind the ship, a boost /
+   brake meter, hit flash and screen shake.
 5. ~~Track report: maps of every level with its track~~
    (`DFOX_TRACK_DUMP` + `tools/trackmap.py`).
 6. Android touch layout for rails (left thumb slides, right thumb aims).

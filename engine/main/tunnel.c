@@ -109,6 +109,9 @@ typedef struct {
 	byte matcen;		// original matcen number (robot makers)
 	v3 oc, of, ou, orr;	// where it was: centre and frame
 	float yaw, pitch;	// heading in the tunnel
+	float d[4];		// rays to the room's walls, before clamping
+	float in[4];		// a pillar or ledge: the wall this far in
+	char face;		// the short slice in front of or behind one
 } slice;
 
 typedef struct {
@@ -124,6 +127,8 @@ static int Tunnel_ok;
 static int Tunnel_reactor_slice = -1, Tunnel_exit_slice = -1;
 static v3 Ring_c[MAX_SLICES + 1];
 static float Ring_hw[MAX_SLICES + 1], Ring_hh[MAX_SLICES + 1], Ring_d[MAX_SLICES + 1];
+static float Ring_e[MAX_SLICES + 1][4];	// corner reach: right, left, top, bottom (as drawn)
+static int N_obstacles;
 static int N_ring;
 
 int tunnel_active(void) { return Tunnel_ok; }
@@ -369,6 +374,11 @@ static void measure(slice *sl, int pidx)
 		if (sl->tex2[k])
 			keep_fit(sl, k, hs, hside);
 	}
+	for (k = 0; k < 4; k++) {
+		sl->d[k] = d[k];
+		sl->in[k] = 0;
+	}
+	sl->face = 0;
 	sl->hw = clampf((d[0] + d[1]) * 0.5f, MIN_HW, MAX_HW);
 	sl->hh = clampf((d[2] + d[3]) * 0.5f, MIN_HH, MAX_HH);
 	sl->static_light = Segments[s].static_light;
@@ -562,9 +572,9 @@ static void set_uv(side *sd, int sidenum, int slice_i, float *ring_d)
 		int v = Side_to_verts[sidenum][k];
 		int ring = v < 4 ? slice_i : slice_i + 1, c = v & 3;
 		float along = ring_d[ring] / TILE;
-		float hw = Ring_hw[ring], hh = Ring_hh[ring], x, y;
-		x = (c == 0 || c == 1) ? hw : -hw;	// right +
-		y = (c == 0 || c == 3) ? hh : -hh;	// top +
+		float x, y;
+		x = (c == 0 || c == 1) ? Ring_e[ring][0] : -Ring_e[ring][1];	// right +
+		y = (c == 0 || c == 3) ? Ring_e[ring][2] : -Ring_e[ring][3];	// top +
 		if (sidenum == WLEFT || sidenum == WRIGHT) {
 			sd->uvls[k].u = fl2f(along);
 			sd->uvls[k].v = fl2f(-y / TILE);
@@ -618,6 +628,145 @@ static void fit_uv(side *sd, int sidenum, slice *sl, int wi)
 		}
 	}
 }
+
+// ---------------------------------------------------------------------------
+// Obstacles. Where the original room had a pillar or a ledge right by the
+// route (one wall much nearer than the same wall just before and after it),
+// that wall stands out into the tunnel along the slice, as a block with
+// square ends, in the pillar's own texture. Never more than about half the
+// tunnel, never at a bend, near the start, the reactor or the exit.
+
+#define OB_FACE		1.5f		// the block's square ends: short slices
+
+static void insert_slice(int at, slice *src)
+{
+	int i;
+	memmove(&S[at + 1], &S[at], (N_s - at) * sizeof(slice));
+	S[at] = *src;
+	N_s++;
+	for (i = 0; i <= Highest_segment_index; i++)
+		if (Slice_of[i] >= at)
+			Slice_of[i]++;
+	for (i = 0; i <= Highest_object_index; i++)
+		if (Om[i].slice >= at)
+			Om[i].slice++;
+	if (Tunnel_reactor_slice >= at)
+		Tunnel_reactor_slice++;
+	if (Tunnel_exit_slice >= at)
+		Tunnel_exit_slice++;
+}
+
+static slice face_of(slice *b)
+{
+	slice f = *b;
+	int k;
+	f.len = OB_FACE;
+	for (k = 0; k < 4; k++) {
+		f.in[k] = 0;
+		f.tex2[k] = 0;
+		f.fit[k] = 0;
+	}
+	f.face = 1;
+	f.special = 0;
+	f.matcen = -1;
+	return f;
+}
+
+static int steady(int a, int b)
+{
+	int i;
+	for (i = a; i <= b; i++)
+		if (fabsf(S[i].yaw - S[a].yaw) > 1e-4f || fabsf(S[i].pitch - S[a].pitch) > 1e-4f)
+			return 0;
+	return 1;
+}
+
+static void place_obstacles(void)
+{
+	int i, n, k, m;
+	float along = 0, last = -1e9f, reactor = -1e9f;
+	N_obstacles = 0;
+	if (Tunnel_reactor_slice >= 0)	// where the ship stops for the reactor
+		for (reactor = 0, i = 0; i < Tunnel_reactor_slice; i++)
+			reactor += S[i].len;
+	for (i = 0; i < 2 && i < N_s; i++)
+		along += S[i].len;
+	for (i = 2; i + 3 < N_s && N_s + 2 < MAX_SLICES;) {
+		int best_k = -1, best_n = 0;
+		float best_in = 0, best_rel = 1;
+		if (i + 3 > Tunnel_exit_slice || along < 150.0f || along - last < 160.0f ||
+			(along > reactor - 180.0f && along < reactor + 60.0f)) {
+			along += S[i].len;
+			i++;
+			continue;
+		}
+		for (n = 1; n <= 2; n++) {
+			int j = i + n - 1, bad = 0;
+			if (j + 2 >= N_s || j + 3 > Tunnel_exit_slice)
+				break;
+			for (m = i - 2; m <= j + 2; m++)
+				if (S[m].face || (m >= i && m <= j && S[m].special))
+					bad = 1;
+			if (bad || !steady(i - 1, j + 1))
+				continue;
+			for (k = 0; k < 4; k++) {
+				float dmax = 0, before, after, base, half, inset, cap, full;
+				for (m = i; m <= j; m++)
+					if (S[m].d[k] > dmax)
+						dmax = S[m].d[k];
+				before = fmaxf(S[i - 1].d[k], S[i - 2].d[k]);
+				after = fmaxf(S[j + 1].d[k], S[j + 2].d[k]);
+				base = fminf(before, after);
+				if (dmax > 0.6f * base || base - dmax < 8.0f)
+					continue;
+				half = k < 2 ? (S[i - 1].hw + S[j + 1].hw) * 0.5f : (S[i - 1].hh + S[j + 1].hh) * 0.5f;
+				inset = half - dmax;
+				full = 2 * half;
+				cap = fminf(0.45f * full, full - 26.0f);
+				if (inset > cap)
+					inset = cap;
+				if (inset < 5.0f)
+					continue;
+				if (dmax / base < best_rel) {
+					best_rel = dmax / base;
+					best_k = k;
+					best_n = n;
+					best_in = inset;
+				}
+			}
+		}
+		if (best_k < 0) {
+			along += S[i].len;
+			i++;
+			continue;
+		}
+		{
+			int j = i + best_n - 1;
+			float hwb = (S[i - 1].hw + S[j + 1].hw) * 0.5f, hhb = (S[i - 1].hh + S[j + 1].hh) * 0.5f;
+			slice f;
+			for (m = i; m <= j; m++) {
+				if (best_k < 2)
+					S[m].hw = hwb;
+				else
+					S[m].hh = hhb;
+				S[m].in[best_k] = best_in;
+			}
+			f = face_of(&S[j]);
+			insert_slice(j + 1, &f);
+			f = face_of(&S[i]);
+			insert_slice(i, &f);
+			N_obstacles++;
+			platform_log("tunnel: obstacle at %.0f: %s wall in %.0f of %.0f, %.0f long (it was %.0f away)",
+				along, best_k == 0 ? "right" : best_k == 1 ? "left" : best_k == 2 ? "top" : "bottom",
+				best_in, best_k < 2 ? 2 * S[i + 1].hw : 2 * S[i + 1].hh, S[i + 1].len * best_n, S[i + 1].d[best_k]);
+			last = along;
+			for (m = i; m <= j + 2; m++)
+				along += S[m].len;
+			i = j + 3;
+		}
+	}
+}
+
 
 static int find_exit(int *eseg, int *eside, int *ewall)
 {
@@ -815,6 +964,7 @@ int tunnel_build(void)
 
 	map_objects();
 	plan_heading();
+	place_obstacles();
 
 	// ---- what has to survive the rebuild ----
 	memcpy(old_matcen, RobotCenters, sizeof(old_matcen));
@@ -935,6 +1085,15 @@ int tunnel_build(void)
 			int a = i > 0 ? i - 1 : 0, b = i < N_s ? i : N_s - 1;
 			Ring_hw[i] = (S[a].hw + S[b].hw) * 0.5f;
 			Ring_hh[i] = (S[a].hh + S[b].hh) * 0.5f;
+			{	// a block's wall comes in at both its ends
+				float in[4];
+				for (k = 0; k < 4; k++)
+					in[k] = fmaxf(S[a].in[k], S[b].in[k]);
+				Ring_e[i][0] = Ring_hw[i] - in[Mirror > 0 ? 0 : 1];
+				Ring_e[i][1] = Ring_hw[i] - in[Mirror > 0 ? 1 : 0];
+				Ring_e[i][2] = Ring_hh[i] - in[2];
+				Ring_e[i][3] = Ring_hh[i] - in[3];
+			}
 			Ring_c[i] = p;
 			Ring_d[i] = dist;
 			if (i < N_s) {
@@ -953,11 +1112,11 @@ int tunnel_build(void)
 		v3 f = heading(yaw, pitch), u = { -sinf(pitch) * sinf(yaw), cosf(pitch), -sinf(pitch) * cosf(yaw) };
 		v3 r = mul(cross(u, f), (float)Mirror);
 		v3 c = Ring_c[i];
-		float w = Ring_hw[i], h = Ring_hh[i];
-		Vertices[4 * i + 0] = vms_of(add(c, add(mul(u, h), mul(r, w))));	// top right
-		Vertices[4 * i + 1] = vms_of(add(c, add(mul(u, -h), mul(r, w))));	// bottom right
-		Vertices[4 * i + 2] = vms_of(add(c, add(mul(u, -h), mul(r, -w))));	// bottom left
-		Vertices[4 * i + 3] = vms_of(add(c, add(mul(u, h), mul(r, -w))));	// top left
+		float *e = Ring_e[i];
+		Vertices[4 * i + 0] = vms_of(add(c, add(mul(u, e[2]), mul(r, e[0]))));	// top right
+		Vertices[4 * i + 1] = vms_of(add(c, add(mul(u, -e[3]), mul(r, e[0]))));	// bottom right
+		Vertices[4 * i + 2] = vms_of(add(c, add(mul(u, -e[3]), mul(r, -e[1]))));	// bottom left
+		Vertices[4 * i + 3] = vms_of(add(c, add(mul(u, e[2]), mul(r, -e[1]))));	// top left
 	}
 	Highest_vertex_index = Num_vertices - 1;
 
@@ -1061,7 +1220,7 @@ int tunnel_build(void)
 	for (i = 0; i <= Highest_object_index; i++) {
 		object *o = &Objects[i];
 		int sl;
-		float yaw, pitch, sz, mx, my, mz;
+		float yaw, pitch, sz, mx, my, mz, mx2, my2;
 		v3 f, u, r, c, p;
 		if (o->type == OBJ_NONE)
 			continue;
@@ -1073,19 +1232,24 @@ int tunnel_build(void)
 		r = cross(u, f);
 		c = mul(add(Ring_c[sl], Ring_c[sl + 1]), 0.5f);
 		sz = f2fl(o->size);
-		mx = S[sl].hw - sz - 1.5f;
-		my = S[sl].hh - sz - 1.5f;
+		// clear of a block's wall too: mx / my the + side, mx2 / my2 the -
+		mx = S[sl].hw - S[sl].in[0] - sz - 1.5f;
+		mx2 = S[sl].hw - S[sl].in[1] - sz - 1.5f;
+		my = S[sl].hh - S[sl].in[2] - sz - 1.5f;
+		my2 = S[sl].hh - S[sl].in[3] - sz - 1.5f;
 		mz = S[sl].len * 0.5f - 1.0f;
 		if (mx < 0) mx = 0;
+		if (mx2 < 0) mx2 = 0;
 		if (my < 0) my = 0;
+		if (my2 < 0) my2 = 0;
 		if (mz < 0) mz = 0;
 		if (o->type == OBJ_PLAYER) {
 			p = add(Ring_c[0], mul(sub(Ring_c[1], Ring_c[0]), 0.3f));
 		} else if (o->type == OBJ_CNTRLCEN) {
 			p = add(c, mul(u, -(S[sl].hh - sz - 0.5f)));
 		} else {
-			p = add(c, add(mul(r, clampf(Om[i].x, -mx, mx)),
-				add(mul(u, clampf(Om[i].y, -my, my)), mul(f, clampf(Om[i].z, -mz, mz)))));
+			p = add(c, add(mul(r, clampf(Om[i].x, -mx2, mx)),
+				add(mul(u, clampf(Om[i].y, -my2, my)), mul(f, clampf(Om[i].z, -mz, mz)))));
 		}
 		o->pos = vms_of(p);
 		o->last_pos = o->pos;
@@ -1101,8 +1265,8 @@ int tunnel_build(void)
 	}
 
 	Tunnel_ok = 1;
-	platform_log("tunnel: level %d: %d slices (%d of the route's %d segments, exit tunnel %d), %.0f units, target slice %d",
-		Current_level_num, N_s, Tunnel_exit_slice + 1, N_path, n_tun, Ring_d[N_s], Tunnel_reactor_slice);
+	platform_log("tunnel: level %d: %d slices (%d of the route's %d segments, exit tunnel %d), %.0f units, target slice %d, %d obstacles",
+		Current_level_num, N_s, Tunnel_exit_slice + 1, N_path, n_tun, Ring_d[N_s], Tunnel_reactor_slice, N_obstacles);
 	return 1;
 }
 
