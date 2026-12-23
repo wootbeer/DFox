@@ -113,6 +113,8 @@ static fix Rail_s;			// distance along the track
 static int Rail_idx;			// sample at or before Rail_s
 static fix Off_x, Off_y, Vel_x, Vel_y;	// offset from the track in its frame, and its speed
 static fix Speed;
+static fix Boost_gauge = F1_0;		// 0..1, drains while boosting or braking
+static int Boost_spent;			// run dry: not again till half full
 static int Was_dead;
 static fix Death_s;
 static int Exit_fired;
@@ -140,6 +142,10 @@ static int Behind_sig[MAX_OBJECTS];
 static char Behind[MAX_OBJECTS];
 
 #define BASE_SPEED	i2f(39)
+#define BOOST_SPEED	i2f(74)
+#define BRAKE_SPEED	i2f(17)
+#define BOOST_TIME	3		// seconds a full gauge lasts
+#define BOOST_REFILL	4		// seconds to fill it
 #define LAT_SPEED	i2f(62)
 #define BOMB_LEAD	i2f(45)	// a bomb's speed over the ship's
 #define SHIP_MARGIN	i2f(1)
@@ -1164,8 +1170,9 @@ void rails_filter_controls(void)
 	Controls.rear_view_down_state = 0;
 	Cruise_speed = 0;
 	{	// testing: DFOX_AUTOFIRE=1 holds the trigger, DFOX_SLIDE=1 weaves about
-		static int autofire = -1, slide = -1;
+		static int autofire = -1, slide = -1, pedal = -1;	// DFOX_PEDAL=1 boosts and brakes in turn
 		if (autofire < 0) {
+			pedal = getenv("DFOX_PEDAL") ? 1 : 0;
 			autofire = getenv("DFOX_AUTOFIRE") ? 1 : 0;
 			slide = getenv("DFOX_SLIDE") ? 1 : 0;
 		}
@@ -1182,6 +1189,11 @@ void rails_filter_controls(void)
 			Controls.fire_primary_state = 1;
 			if (getenv("DFOX_GOD"))
 				Players[Player_num].shields = i2f(200);
+		}
+		if (pedal) {
+			int ph = f2i(GameTime) % 12;
+			keyd_pressed[KEY_E] = ph >= 2 && ph < 6;
+			keyd_pressed[KEY_Q] = ph >= 8 && ph < 10;
 		}
 		if (slide) {
 			int ph = (GameTime >> 15) % 8;
@@ -1290,7 +1302,8 @@ static void robots_behind(object *ship, vms_vector *fwd)
 		ahead = vm_vec_dot(&d, fwd);
 		dist = vm_vec_mag_quick(&d);
 		// may fire only from well ahead, inside a cone in front of the ship
-		Behind[i] = !(ahead > i2f(20) && ahead > dist / 2);
+		// and not from inside the fog
+		Behind[i] = !(ahead > i2f(20) && ahead > dist / 2 && ahead < i2f(RAILS_FOG_END - 60));
 		if (Behind[i])
 			Ai_local_info[i].next_fire = F1_0;
 		if (ahead < -(o->size + ship->size) && !setpiece_scripted(i) && !seen_by_camera(o, fwd))
@@ -1365,6 +1378,8 @@ int rails_flying_controls(object *obj)
 		}
 		Off_x = Off_y = Vel_x = Vel_y = 0;
 		Speed = BASE_SPEED;
+		Boost_gauge = F1_0;
+		Boost_spent = 0;
 		Exit_fired = 0;
 		Hold_msg = Escape_msg = 0;
 		Hold_blend = 0;
@@ -1397,10 +1412,26 @@ int rails_flying_controls(object *obj)
 	}
 
 	// --- speed along the track
+	// boost and brake share a gauge that drains while either is held and
+	// fills again after; run dry, it has to get to half first
 	boost = 0;
-	if (keyd_pressed[KEY_E]) boost += F1_0;
+	if (keyd_pressed[KEY_E] || keyd_pressed[KEY_LSHIFT] || keyd_pressed[KEY_RSHIFT]) boost += F1_0;
 	if (keyd_pressed[KEY_Q]) boost -= F1_0;
-	target_speed = BASE_SPEED + (boost > 0 ? fixmul(BASE_SPEED, F1_0 * 6 / 10) : boost < 0 ? -fixmul(BASE_SPEED, F1_0 / 2) : 0);
+	if (Hold_index >= 0 && target_alive() && Rail_s >= Track[Hold_index].dist)
+		boost = 0;	// stopped at the reactor
+	if (boost && !Boost_spent) {
+		Boost_gauge -= FrameTime / BOOST_TIME;
+		if (Boost_gauge <= 0) {
+			Boost_gauge = 0;
+			Boost_spent = 1;
+		}
+	} else {
+		boost = 0;
+		Boost_gauge += FrameTime / BOOST_REFILL;
+		if (Boost_gauge > F1_0) Boost_gauge = F1_0;
+		if (Boost_gauge >= F1_0 / 2) Boost_spent = 0;
+	}
+	target_speed = boost > 0 ? BOOST_SPEED : boost < 0 ? BRAKE_SPEED : BASE_SPEED;
 	if (Hold_index >= 0 && !target_alive() && Rail_s >= Track[Hold_index].dist && Fuelcen_seconds_left > 0) {
 		// escape: fast enough to make the exit with time to spare
 		fix left = Track[Track_n - 1].dist - Rail_s;
@@ -1412,7 +1443,7 @@ int rails_flying_controls(object *obj)
 			HUD_init_message("Get to the exit!");
 		}
 	}
-	Speed = approach(Speed, target_speed, i2f(3));
+	Speed = approach(Speed, target_speed, i2f(5));
 	Rail_s += fixmul(Speed, FrameTime);
 	lim = end_dist();
 	if (Rail_s >= lim) {
@@ -1557,7 +1588,11 @@ int rails_camera(vms_vector *eye, vms_matrix *m, int *seg)
 	// behind and above the ship, drawn back towards the track's middle so the
 	// ship moves about the screen
 	want = p->pos;
-	vm_vec_scale_add2(&want, &tm.fvec, -CAM_BACK);
+	{	// a boost pulls the ship away from the camera, a brake lets it catch up
+		fix pull = fixmul(fixdiv(Speed - BASE_SPEED, BASE_SPEED), i2f(11));
+		if (pull > i2f(11)) pull = i2f(11);
+		vm_vec_scale_add2(&want, &tm.fvec, -(CAM_BACK + pull));
+	}
 	vm_vec_scale_add2(&want, &tm.uvec, CAM_UP + fixmul(CAM_UP * 2, Hold_blend));
 	vm_vec_scale_add2(&want, &tm.rvec, -fixmul(Off_x, F1_0 * 35 / 100));
 	vm_vec_scale_add2(&want, &tm.uvec, -fixmul(Off_y, F1_0 * 35 / 100));
@@ -1854,12 +1889,34 @@ void rails_draw_hud(void)
 		gr_setcolor(gr_getcolor(6, 16, 6));
 		gr_rect(Ahead_sx - 1, Ahead_sy - 1, Ahead_sx + 1, Ahead_sy + 1);
 	}
+	{	// the boost gauge, bottom middle: red while it's run dry
+		int cw = grd_curcanv->cv_bitmap.bm_w, ch = grd_curcanv->cv_bitmap.bm_h;
+		int w, h, aw, gw = cw / 6, gh = ch / 96 + 2, gx, gy;
+		gr_set_curfont(GAME_FONT);
+		gr_get_string_size("BOOST", &w, &h, &aw);
+		gx = (cw - gw) / 2;
+		gy = ch - gh - ch / 60 - 2;
+		gr_set_fontcolor(Boost_spent ? gr_getcolor(31, 6, 4) : gr_getcolor(0, 31, 0), -1);
+		h = f2i(h * Scale_factor);
+		w = f2i(w * Scale_factor);
+		gr_scale_printf((cw - w) / 2, gy - h - 4, Scale_factor, Scale_factor, "BOOST");
+		gr_setcolor(gr_getcolor(0, 14, 0));
+		gr_rect(gx - 2, gy - 2, gx + gw + 2, gy + gh + 2);
+		gr_setcolor(gr_getcolor(0, 0, 0));
+		gr_rect(gx - 1, gy - 1, gx + gw + 1, gy + gh + 1);
+		if (Boost_gauge > F1_0 / 50) {
+			gr_setcolor(Boost_spent ? gr_getcolor(31, 6, 4) : gr_getcolor(8, 26, 31));
+			gr_rect(gx, gy, gx + fixmul(gw, Boost_gauge), gy + gh);
+		}
+	}
 	if (Hold_index >= 0 && target_alive() && Rail_s >= Track[Hold_index].dist - i2f(2)) {
 		int w, h, aw;
 		const char *txt = Target_type == 2 ? "DESTROY THE BOSS" : "DESTROY THE REACTOR";
 		gr_set_curfont(GAME_FONT);
 		gr_set_fontcolor(gr_getcolor(31, 24, 0), -1);
 		gr_get_string_size((char *)txt, &w, &h, &aw);
-		gr_printf((grd_curcanv->cv_bitmap.bm_w - w) / 2, grd_curcanv->cv_bitmap.bm_h / 6, "%s", txt);
+		// (gr_printf draws nothing with this renderer)
+		gr_scale_printf((grd_curcanv->cv_bitmap.bm_w - f2i(w * Scale_factor)) / 2, grd_curcanv->cv_bitmap.bm_h / 6,
+				Scale_factor, Scale_factor, "%s", txt);
 	}
 }

@@ -915,6 +915,12 @@ void piggy_bitmap_page_in( bitmap_index bitmap )
 			}
 			descent_critical_error = 0;
 			temp = cfread( &Piggy_bitmap_cache_data[Piggy_bitmap_cache_next], 1, bmp->bm_h*bmp->bm_w, Piggy_fp );
+			// DFox: the first read fails here just as it does above; left
+			// alone, that texture stayed black for the whole run
+			if ( temp == EOF ) {
+				cfseek(Piggy_fp, GameBitmapOffset[i], SEEK_SET);
+				temp = cfread( &Piggy_bitmap_cache_data[Piggy_bitmap_cache_next], 1, bmp->bm_h*bmp->bm_w, Piggy_fp );
+			}
 			if ( descent_critical_error )	{
 				piggy_critical_error();
 				goto ReDoIt;

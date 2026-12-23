@@ -13,9 +13,12 @@
 #include <OpenGLES/ES1/gl.h>
 #endif
 #include <math.h>
+#include <stdlib.h>
 #include "gr.h"
 #include "setupogles.h"
 #include "viewcontrollerc.h"
+#include "3d.h"
+#include "globvars.h"
 
 void g3_ogles_start_frame() {
 	GLfloat x0, x1, y0, y1;
@@ -48,8 +51,34 @@ void g3_ogles_start_frame() {
 	glHint(GL_PERSPECTIVE_CORRECTION_HINT, GL_NICEST);
 }
 
+// DFox: the view wiped to black, then everything drawn in this frame fading
+// into it between start and end (world units ahead of the eye; end 0: no
+// fog). After the view matrix is set, before anything is drawn.
+void g3_ogles_world_fog(float start, float end) {
+	GLint vp[4];
+	GLfloat black[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
+	float zs = f2fl(Matrix_scale.z);	// the view matrix scales z by the zoom
+
+	glGetIntegerv(GL_VIEWPORT, vp);
+	glEnable(GL_SCISSOR_TEST);
+	glScissor(vp[0], vp[1], vp[2], vp[3]);
+	glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+	glClear(GL_COLOR_BUFFER_BIT);
+	glDisable(GL_SCISSOR_TEST);
+	if (end <= 0)
+		return;
+	glFogf(GL_FOG_MODE, GL_LINEAR);
+	glFogfv(GL_FOG_COLOR, black);
+	glFogf(GL_FOG_START, start * zs);
+	glFogf(GL_FOG_END, end * zs);
+	glHint(GL_FOG_HINT, GL_NICEST);
+	glEnable(GL_FOG);
+}
+
 void g3_ogles_end_frame() {
 	GLint viewWidth, viewHeight;
+
+	glDisable(GL_FOG);
 
 	getRenderBufferSize(&viewWidth, &viewHeight);
 	glViewport(0, 0, viewWidth, viewHeight);

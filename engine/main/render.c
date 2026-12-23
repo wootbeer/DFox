@@ -310,6 +310,8 @@ static char rcsid[] = "$Id: render.c 2.5 1995/12/19 15:31:36 john Exp $";
 #include "mono.h"
 #include "render.h"
 #include "rails.h"
+#include "args.h"
+#include "globvars.h"
 #include "game.h"
 #include "object.h"
 #include "laser.h"
@@ -1667,6 +1669,11 @@ int first_terminal_seg;
 
 //build a list of segments to be rendered
 //fills in Render_list & N_render_segs
+// DFox, on the rails: the tunnel is drawn as far as this (world units, 0 =
+// the original's so many segments deep), where the fog has closed over it.
+static fix Rails_view_dist = 0;
+extern void g3_ogles_world_fog(float start, float end);
+
 void build_segment_list(int start_seg_num)
 {
 	int	lcnt,scnt,ecnt;
@@ -1703,7 +1710,7 @@ void build_segment_list(int start_seg_num)
 	
 	//build list
 	
-	for (l=0;l<Render_depth;l++) {
+	for (l=0;l<(Rails_view_dist ? MAX_RENDER_SEGS : Render_depth);l++) {
 		
 		//while (scnt < ecnt) {
 		for (scnt=0;scnt < ecnt;scnt++) {
@@ -1754,6 +1761,14 @@ void build_segment_list(int start_seg_num)
 							codes_and &= Segment_points[seg->verts[sv[i]]].p3_codes;
 						
 						if (codes_and & CC_BEHIND) continue;
+
+						if (Rails_view_dist) {	// all in the fog?
+							fix far_z = fixmul(Rails_view_dist, Matrix_scale.z);
+							for (i=0;i<4;i++)
+								if (Segment_points[seg->verts[sv[i]]].p3_z < far_z)
+									break;
+							if (i == 4) continue;
+						}
 						
 					}
 					child_list[n_children++] = c;
@@ -2220,7 +2235,17 @@ void render_frame(fix eye_offset)
 		gr_clear_canvas(Clear_window_color);
 	}
 
+	Rails_view_dist = 0;
+	if (rails_view) {
+		static int fog = -1;
+		if (fog < 0)
+			fog = !FindArg("-nofog");
+		Rails_view_dist = i2f(RAILS_FOG_END);
+		g3_ogles_world_fog(RAILS_FOG_START, fog ? RAILS_FOG_END : 0);
+	}
+
 	render_mine(start_seg_num,eye_offset);
+	Rails_view_dist = 0;
 
 	if (Use_player_head_angles ) 
 		draw_3d_reticle(eye_offset);

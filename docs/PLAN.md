@@ -40,8 +40,10 @@ the ship moves, the camera, and a few level rules.
   `-notunnel` keeps the original mine, with a track laid through it.
 - **Track:** the tunnel's middle, sampled every 2 units with a frame
   (forward / up / right) and the free room around it.
-- **Movement:** forward speed is automatic (E / Q, RB / LB: faster /
-  slower; never backwards). The player slides the ship up, down, left and
+- **Movement:** forward speed is automatic (39 units/s), never
+  backwards. Boost (E or Shift, RB: 74) and brake (Q, LB: 17) share a gauge
+  that lasts 3 s and refills in 4; run dry, it must get to half first.
+  The camera falls back on a boost and closes in on a brake. The player slides the ship up, down, left and
   right inside the tunnel's cross-section.
 - **Aiming:** a crosshair independent of the ship: the mouse puts it
   anywhere on screen, the right stick pushes it (it drifts back to straight
@@ -73,6 +75,10 @@ the ship moves, the camera, and a few level rules.
   robots' own AI takes over. One V at a time, none in front of the
   reactor; big robots don't fly in Vs; an overtake with no room to pass
   becomes a rush. `-nosetpieces` leaves every robot where it was.
+- **View distance:** the tunnel is drawn 440 units ahead and fades to black
+  from 260 (`RAILS_FOG_*` in rails.h; `-nofog` to see without). The original
+  stopped after at most 20 segments and left the last frame showing through
+  the hole; the view is now also wiped every frame.
 - **Pickups:** powerups and hostages near the track ahead drift into the
   ship, since it can't turn to get them.
 - **Set pieces:** the ship stops in front of the reactor or boss ("Destroy
@@ -110,8 +116,8 @@ Android-only.
    hands-off run (auto-fire) finishes it. Boss levels (7, 27).~~ All 27
    levels and the 3 secret levels, 1–4 minutes each.
 4. Set pieces: ~~robots flying in (overtake, rush, sweep, drop) and
-   obstacles from the rooms~~; doors closing behind the ship, a boost /
-   brake meter, hit flash and screen shake.
+   obstacles from the rooms~~; doors closing behind the ship, ~~a boost /
+   brake meter~~, hit flash and screen shake.
 5. ~~Track report: maps of every level with its track~~
    (`DFOX_TRACK_DUMP` + `tools/trackmap.py`).
 6. Android touch layout for rails (left thumb slides, right thumb aims).

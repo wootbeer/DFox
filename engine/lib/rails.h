@@ -20,6 +20,10 @@ extern int Rails_invert_y;		// up on the stick / W moves the ship down
 extern int Rails_aim_assist;		// shots bend to a robot close to the crosshair
 extern int Rails_show_track;		// a faint guide line along the track ahead
 
+// The dark at the far end of the tunnel: it starts, and hides all (units)
+#define RAILS_FOG_START	260
+#define RAILS_FOG_END	440
+
 int rails_active(void);
 void rails_level_loaded(void);		// gameseq.c, after load_level(): lay a new track
 void rails_filter_controls(void);	// end of controls_read_all(): no turning, no reverse

@@ -50,6 +50,9 @@
 #include "newdemo.h"
 
 #include "rails.h"
+#include "piggy.h"
+#include "textures.h"
+#include "bm.h"
 
 extern void platform_log(const char *fmt, ...);
 
@@ -128,6 +131,7 @@ static int Tunnel_reactor_slice = -1, Tunnel_exit_slice = -1;
 static v3 Ring_c[MAX_SLICES + 1];
 static float Ring_hw[MAX_SLICES + 1], Ring_hh[MAX_SLICES + 1], Ring_d[MAX_SLICES + 1];
 static float Ring_e[MAX_SLICES + 1][4];	// corner reach: right, left, top, bottom (as drawn)
+static float Ring_w[MAX_SLICES + 1][4];	// way along each of those walls' own surface
 static int N_obstacles;
 static int N_ring;
 
@@ -563,15 +567,17 @@ typedef struct {
 	short trig;		// index into New_trig, -1 none
 } new_wall;
 
-static void set_uv(side *sd, int sidenum, int slice_i, float *ring_d)
+static void set_uv(side *sd, int sidenum, int slice_i)
 {
-	// u along the tunnel or across, v across or along, from the corner's
+	// u along the wall's surface or across, v across or along, from the corner's
 	// place in the ring: corners 0 TR, 1 BR, 2 BL, 3 TL; 4-7 the next ring
 	int k;
 	for (k = 0; k < 4; k++) {
 		int v = Side_to_verts[sidenum][k];
 		int ring = v < 4 ? slice_i : slice_i + 1, c = v & 3;
-		float along = ring_d[ring] / TILE;
+		// not along the tunnel's middle: a wall that steps in or out would
+		// have a sliver of texture smeared over the step
+		float along = Ring_w[ring][sidenum == WRIGHT ? 0 : sidenum == WLEFT ? 1 : sidenum == WTOP ? 2 : 3] / TILE;
 		float x, y;
 		x = (c == 0 || c == 1) ? Ring_e[ring][0] : -Ring_e[ring][1];	// right +
 		y = (c == 0 || c == 3) ? Ring_e[ring][2] : -Ring_e[ring][3];	// top +
@@ -1119,6 +1125,17 @@ int tunnel_build(void)
 		Vertices[4 * i + 3] = vms_of(add(c, add(mul(u, e[2]), mul(r, -e[1]))));	// top left
 	}
 	Highest_vertex_index = Num_vertices - 1;
+	memset(Ring_w[0], 0, sizeof(Ring_w[0]));
+	for (i = 1; i < N_ring; i++) {
+		static const int corner[4][2] = { { 0, 1 }, { 2, 3 }, { 0, 3 }, { 1, 2 } };	// right, left, top, bottom
+		for (k = 0; k < 4; k++) {
+			float l = 0;
+			int c;
+			for (c = 0; c < 2; c++)
+				l += 0.5f * len(sub(v3_of(&Vertices[4 * i + corner[k][c]]), v3_of(&Vertices[4 * (i - 1) + corner[k][c]])));
+			Ring_w[i][k] = Ring_w[i - 1][k] + l;
+		}
+	}
 
 	fuelcen_reset();
 	for (i = 0; i < N_s; i++) {
@@ -1141,7 +1158,7 @@ int tunnel_build(void)
 			sd->tmap_num2 = S[i].tex2[wi];
 			for (k = 0; k < 4; k++)
 				sd->uvls[k].l = S[i].light[wi];
-			set_uv(sd, sn, i, Ring_d);
+			set_uv(sd, sn, i);
 			if (S[i].fit[wi] && sn != WFRONT && sn != WBACK) {
 				// shown once: not again where the slice before had the same side
 				if (i > 0 && S[i - 1].fit[wi] && S[i - 1].src[wi] == S[i].src[wi])

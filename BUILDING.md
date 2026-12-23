@@ -102,6 +102,7 @@ anywhere else.
 | `-firstperson` | original first-person Descent instead of the rails |
 | `-notunnel` | rails through the original mine instead of the straight tunnel |
 | `-nosetpieces` | robots stay where the level put them (no flying in) |
+| `-nofog` | no darkness at the far end of the tunnel |
 | `-nomouseflight` | first person only: mouse doesn't steer the ship |
 
 Plus Descent's own switches (`-nosound`, `-nomusic`, ...).
@@ -116,7 +117,7 @@ On rails (the default) the ship flies along the level by itself.
 | mouse | right stick | move the crosshair (shots go where it points) |
 | left button / Ctrl | RT | fire primary |
 | right button / Space | LT | fire secondary |
-| E / Q | RB / LB | faster / slower |
+| E or Shift / Q | RB / LB | boost / brake (they share the gauge at the bottom) |
 | 1–5, 6–0 | Y, D-pad ← → / B | primary / secondary weapon |
 | F | A | flare |
 | B | X | drop bomb |
@@ -149,7 +150,8 @@ With `-firstperson` all of Descent's default controls work as before
 
 Environment variables for automated runs (headless with `xvfb-run`):
 `DFOX_SHOT_SECS=<s>` saves a frame every s seconds, `DFOX_QUIT_SECS=<s>`
-quits after s seconds, `DFOX_AUTOFIRE=1` holds the trigger, `DFOX_SLIDE=1`
+quits after s seconds, `DFOX_AUTOFIRE=1` holds the trigger, `DFOX_PEDAL=1` boosts and
+brakes in turn, `DFOX_SLIDE=1`
 weaves the ship about, `DFOX_RAILS_LOG=1` logs the ship's place on the track
 every 2 seconds, `DFOX_GOD=1` keeps the shields full. The autofire bot
 also puts the crosshair on the nearest robot in view (the reactor or boss
