@@ -203,6 +203,7 @@ COPYRIGHT 1993-1998 PARALLAX SOFTWARE CORPORATION.  ALL RIGHTS RESERVED.
 
 
 #include <stdlib.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <string.h>	//	for memset()
 #include <math.h>
@@ -244,13 +245,17 @@ void compute_center_point_on_side(vms_vector *vp,segment *sp,int side)
 void compute_segment_center(vms_vector *vp,segment *sp)
 {
 	int			v;
+	int64_t		x = 0, y = 0, z = 0;
 
-	vm_vec_zero(vp);
-
-	for (v=0; v<8; v++)
-		vm_vec_add2(vp,&Vertices[sp->verts[v]]);
-
-	vm_vec_scale(vp,F1_0/8);
+	// DFox: the tunnel runs past 4096 units, where a sum of eight in 32 bits overflows
+	for (v=0; v<8; v++) {
+		x += Vertices[sp->verts[v]].x;
+		y += Vertices[sp->verts[v]].y;
+		z += Vertices[sp->verts[v]].z;
+	}
+	vp->x = (fix) (x / 8);
+	vp->y = (fix) (y / 8);
+	vp->z = (fix) (z / 8);
 }
 
 // -----------------------------------------------------------------------------

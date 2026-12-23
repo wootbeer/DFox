@@ -131,7 +131,8 @@ static int Tunnel_reactor_slice = -1, Tunnel_exit_slice = -1;
 static v3 Ring_c[MAX_SLICES + 1];
 static float Ring_hw[MAX_SLICES + 1], Ring_hh[MAX_SLICES + 1], Ring_d[MAX_SLICES + 1];
 static float Ring_e[MAX_SLICES + 1][4];	// corner reach: right, left, top, bottom (as drawn)
-static float Ring_w[MAX_SLICES + 1][4];	// way along each of those walls' own surface
+static float Ring_w[MAX_SLICES + 1][4];	// way along each of those walls' own surface (really right, left)
+static float Run_start[4][MAX_SLICES], Run_rate[4][MAX_SLICES];	// see lay_runs
 static int N_obstacles;
 static int N_ring;
 
@@ -540,6 +541,7 @@ static void map_objects(void)
 	}
 }
 
+
 // ---------------------------------------------------------------------------
 // Building it
 
@@ -567,72 +569,139 @@ typedef struct {
 	short trig;		// index into New_trig, -1 none
 } new_wall;
 
-static void set_uv(side *sd, int sidenum, int slice_i)
+// Which way each wall's picture lies, as (along the tunnel, across the wall):
+// walls (across is up) upright, as seen from inside; the ceiling and floor
+// so that they read right to a ship flying in. Right, left, top, bottom.
+static const float Pic_right[4][2] = { { -1, 0 }, { 1, 0 }, { 0, 1 }, { 0, 1 } };
+static const float Pic_down[4][2] = { { 0, -1 }, { 0, -1 }, { 1, 0 }, { -1, 0 } };
+
+// Where corner k of a tunnel side is: the ring, and -1/1 to the really
+// right and to the top.
+static int corner_at(int sidenum, int k, int *right, int *top)
 {
-	// u along the wall's surface or across, v across or along, from the corner's
-	// place in the ring: corners 0 TR, 1 BR, 2 BL, 3 TL; 4-7 the next ring
-	int k;
-	for (k = 0; k < 4; k++) {
-		int v = Side_to_verts[sidenum][k];
-		int ring = v < 4 ? slice_i : slice_i + 1, c = v & 3;
-		// not along the tunnel's middle: a wall that steps in or out would
-		// have a sliver of texture smeared over the step
-		float along = Ring_w[ring][sidenum == WRIGHT ? 0 : sidenum == WLEFT ? 1 : sidenum == WTOP ? 2 : 3] / TILE;
-		float x, y;
-		x = (c == 0 || c == 1) ? Ring_e[ring][0] : -Ring_e[ring][1];	// right +
-		y = (c == 0 || c == 3) ? Ring_e[ring][2] : -Ring_e[ring][3];	// top +
-		if (sidenum == WLEFT || sidenum == WRIGHT) {
-			sd->uvls[k].u = fl2f(along);
-			sd->uvls[k].v = fl2f(-y / TILE);
-		} else if (sidenum == WTOP || sidenum == WBOTTOM) {
-			sd->uvls[k].u = fl2f(x / TILE);
-			sd->uvls[k].v = fl2f(along);
-		} else {
-			sd->uvls[k].u = fl2f(x / TILE);
-			sd->uvls[k].v = fl2f(-y / TILE);
+	int v = Side_to_verts[sidenum][k], c = v & 3;
+	*right = ((c == 0 || c == 1) ? 1 : -1) * Mirror;
+	*top = (c == 0 || c == 3) ? 1 : -1;
+	return v < 4 ? 0 : 1;
+}
+
+// How a wall's texture is laid along it: where on the wall (Ring_w) tile 0
+// starts and tiles per unit, so that a run of one texture shows whole tiles.
+static void lay_runs(int wi, float *start, float *rate)
+{
+	int i, j, m;
+	for (i = 0; i < N_s; i = j) {
+		float l, n;
+		for (j = i + 1; j < N_s && S[j].tex[wi] == S[i].tex[wi] && !S[j].fit[wi] && !S[i].fit[wi]; j++)
+			;
+		l = Ring_w[j][wi] - Ring_w[i][wi];
+		n = floorf(l / TILE + 0.5f);
+		for (m = i; m < j; m++) {
+			start[m] = Ring_w[i][wi];
+			rate[m] = n >= 1 ? n / l : 1 / TILE;
 		}
 	}
 }
 
-
-// A wall with an overlay takes the texture coordinates its old side had,
-// corner for corner (matched by where each corner lies: front or back,
-// top or bottom / left or right), so the screen or sign shows whole.
-static void fit_uv(side *sd, int sidenum, slice *sl, int wi)
+static void set_uv(side *sd, int sidenum, int wi, int slice_i, float start, float rate)
 {
 	int k;
-	float na[4], nb[4];
+	float h0 = Ring_e[slice_i][2] + Ring_e[slice_i][3], h1 = Ring_e[slice_i + 1][2] + Ring_e[slice_i + 1][3];
+	float h = (h0 + h1) * 0.5f, n = floorf(h / TILE + 0.5f);
+	float up_rate = (n < 1 ? 1 : n) / h;	// whole tiles from floor to ceiling
 	for (k = 0; k < 4; k++) {
-		int v = Side_to_verts[sidenum][k], c = v & 3;
-		float x = ((c == 0 || c == 1) ? 1.0f : -1.0f) * (float)Mirror;	// right +
-		float y = (c == 0 || c == 3) ? 1.0f : -1.0f;			// top +
-		na[k] = v < 4 ? -1.0f : 1.0f;
-		nb[k] = wi < 2 ? y : x;
-	}
-	// the corners keep their order round the side (any rotation, either way
-	// round), so the picture is never twisted: take the best such match
-	{
-		int r, dir, bestr = 0, bestd = 1;
-		float bsc = -1e30f;
-		for (dir = -1; dir <= 1; dir += 2)
-			for (r = 0; r < 4; r++) {
-				float sc = 0;
-				for (k = 0; k < 4; k++) {
-					int j = (r + dir * k + 8) & 3;
-					sc += na[k] * sl->fa[wi][j] + nb[k] * sl->fb[wi][j];
-				}
-				if (sc > bsc) {
-					bsc = sc;
-					bestr = r;
-					bestd = dir;
-				}
-			}
-		for (k = 0; k < 4; k++) {
-			int j = (bestr + bestd * k + 8) & 3;
-			sd->uvls[k].u = sl->fu[wi][j];
-			sd->uvls[k].v = sl->fv[wi][j];
+		int right, top, ring = slice_i + corner_at(sidenum, k, &right, &top);
+		// not along the tunnel's middle: a wall that steps in or out would
+		// have a sliver of texture smeared over the step
+		float along = (Ring_w[ring][wi] - start) * rate;
+		float x = right * Ring_e[ring][right * Mirror > 0 ? 0 : 1] / TILE;
+		float y = top > 0 ? (Ring_e[ring][2] + Ring_e[ring][3]) * up_rate : 0;	// from the floor
+		if (sidenum == WFRONT || sidenum == WBACK) {
+			sd->uvls[k].u = fl2f(x);
+			sd->uvls[k].v = fl2f(-y);
+		} else if (wi < 2) {
+			sd->uvls[k].u = fl2f(along * Pic_right[wi][0]);
+			sd->uvls[k].v = fl2f(-y);
+		} else {
+			sd->uvls[k].u = fl2f(x);
+			sd->uvls[k].v = fl2f(along * Pic_down[wi][0]);
 		}
 	}
+}
+
+// Overlays that are trim, not pictures: light strips, hazard stripes and
+// frames down one edge, tubes, arrows, creepers. They have no upright; which
+// edge of the wall they're on is what matters.
+static int is_trim(int t)
+{
+	switch (t) {
+	case 250: case 251: case 252: case 253:			// strips of lights
+	case 279: case 280: case 285: case 286: case 287: case 288: case 292:	// tubes
+	case 313: case 314: case 326: case 327: case 338:
+		return 1;
+	}
+	return 0;
+}
+
+// Texture coordinates on a side to those in its overlay, turned by rot (as
+// texmerge.c does it), and back.
+static void to_overlay(int rot, float u, float v, float *ou, float *ov)
+{
+	*ou = rot == 0 ? u : rot == 1 ? 1 - v : rot == 2 ? 1 - u : v;
+	*ov = rot == 0 ? v : rot == 1 ? u : rot == 2 ? 1 - v : 1 - u;
+}
+
+static void from_overlay(int rot, float ou, float ov, float *u, float *v)
+{
+	to_overlay((4 - rot) & 3, ou, ov, u, v);
+}
+
+// A wall with an overlay shows as much of it as its old side did, so the
+// screen or sign is whole; but upright, whichever way the old side or the
+// old room lay. Trim stays on the edge it was on.
+static void fit_uv(side *sd, int sidenum, slice *sl, int wi)
+{
+	int k, old_rot = (sl->tex2[wi] >> 14) & 3, rot = 0;
+	float ou[4], ov[4], u0, u1, v0, v1, a[2], b[2];
+	for (k = 0; k < 4; k++)
+		to_overlay(old_rot, f2fl(sl->fu[wi][k]), f2fl(sl->fv[wi][k]), &ou[k], &ov[k]);
+	if (is_trim(sl->tex2[wi] & 0x3fff)) {
+		// which way the picture's right pointed, then the turn nearest that
+		float du1 = ou[1] - ou[0], du2 = ou[3] - ou[0], dv1 = ov[1] - ov[0], dv2 = ov[3] - ov[0];
+		float det = du1 * dv2 - du2 * dv1, best = -1e30f;
+		float ra = ((sl->fa[wi][1] - sl->fa[wi][0]) * dv2 - (sl->fa[wi][3] - sl->fa[wi][0]) * dv1) * (det < 0 ? -1 : 1);
+		float rb = ((sl->fb[wi][1] - sl->fb[wi][0]) * dv2 - (sl->fb[wi][3] - sl->fb[wi][0]) * dv1) * (det < 0 ? -1 : 1);
+		for (k = 0; k < 4; k++) {
+			const float *d = (k & 1) ? Pic_down[wi] : Pic_right[wi];
+			float sc = (d[0] * ra + d[1] * rb) * (k == 1 || k == 2 ? -1 : 1);
+			if (sc > best) {
+				best = sc;
+				rot = k;
+			}
+		}
+	}
+	u0 = u1 = ou[0];
+	v0 = v1 = ov[0];
+	for (k = 1; k < 4; k++) {
+		u0 = fminf(u0, ou[k]);
+		u1 = fmaxf(u1, ou[k]);
+		v0 = fminf(v0, ov[k]);
+		v1 = fmaxf(v1, ov[k]);
+	}
+	from_overlay(rot, u0, v0, &a[0], &a[1]);
+	from_overlay(rot, u1, v1, &b[0], &b[1]);
+	u0 = fminf(a[0], b[0]);
+	u1 = fmaxf(a[0], b[0]);
+	v0 = fminf(a[1], b[1]);
+	v1 = fmaxf(a[1], b[1]);
+	for (k = 0; k < 4; k++) {
+		int right, top;
+		float al = corner_at(sidenum, k, &right, &top) ? 1.0f : -1.0f, ac = wi < 2 ? top : right;
+		float r = al * Pic_right[wi][0] + ac * Pic_right[wi][1], d = al * Pic_down[wi][0] + ac * Pic_down[wi][1];
+		sd->uvls[k].u = fl2f(r > 0 ? u1 : u0);
+		sd->uvls[k].v = fl2f(d > 0 ? v1 : v0);
+	}
+	sd->tmap_num2 = (sl->tex2[wi] & 0x3fff) | (rot << 14);
 }
 
 // ---------------------------------------------------------------------------
@@ -1133,9 +1202,11 @@ int tunnel_build(void)
 			int c;
 			for (c = 0; c < 2; c++)
 				l += 0.5f * len(sub(v3_of(&Vertices[4 * i + corner[k][c]]), v3_of(&Vertices[4 * (i - 1) + corner[k][c]])));
-			Ring_w[i][k] = Ring_w[i - 1][k] + l;
+			Ring_w[i][Mirror < 0 && k < 2 ? 1 - k : k] = Ring_w[i - 1][Mirror < 0 && k < 2 ? 1 - k : k] + l;
 		}
 	}
+	for (k = 0; k < 4; k++)
+		lay_runs(k, Run_start[k], Run_rate[k]);
 
 	fuelcen_reset();
 	for (i = 0; i < N_s; i++) {
@@ -1158,7 +1229,7 @@ int tunnel_build(void)
 			sd->tmap_num2 = S[i].tex2[wi];
 			for (k = 0; k < 4; k++)
 				sd->uvls[k].l = S[i].light[wi];
-			set_uv(sd, sn, i);
+			set_uv(sd, sn, wi, i, Run_start[wi][i], Run_rate[wi][i]);
 			if (S[i].fit[wi] && sn != WFRONT && sn != WBACK) {
 				// shown once: not again where the slice before had the same side
 				if (i > 0 && S[i - 1].fit[wi] && S[i - 1].src[wi] == S[i].src[wi])

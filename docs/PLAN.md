@@ -75,6 +75,12 @@ the ship moves, the camera, and a few level rules.
   robots' own AI takes over. One V at a time, none in front of the
   reactor; big robots don't fly in Vs; an overtake with no room to pass
   becomes a rush. `-nosetpieces` leaves every robot where it was.
+- **Which way up:** every wall texture, sign and screen stands upright from
+  the floor and reads the right way round, whichever way it lay in the
+  original room; whole tiles run from floor to ceiling. On the floor and
+  ceiling they read right to a ship flying in. Trim down one edge (light
+  strips, hazard stripes, tubes, arrows: `is_trim` in tunnel.c) stays on
+  the edge it was on.
 - **View distance:** the tunnel is drawn 440 units ahead and fades to black
   from 260 (`RAILS_FOG_*` in rails.h; `-nofog` to see without). The original
   stopped after at most 20 segments and left the last frame showing through
